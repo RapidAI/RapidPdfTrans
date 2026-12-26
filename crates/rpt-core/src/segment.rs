@@ -3320,34 +3320,137 @@ fn font_family(name: &str) -> String {
 }
 
 fn attach_markers(lines: &mut Vec<VisualLine<'_>>) {
-    let mut drop = vec![false; lines.len()];
-    let hosts: Vec<Option<usize>> = (0..lines.len())
-        .map(|index| marker_host(index, lines))
-        .collect();
-    for (index, host) in hosts.into_iter().enumerate() {
-        let Some(host) = host else {
-            continue;
-        };
-        let markers = std::mem::take(&mut lines[index].glyphs);
-        lines[host].glyphs.extend(markers);
-        lines[host]
-            .glyphs
-            .sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
-        lines[host].text = line_text(&lines[host].glyphs);
-        if let Some((left, right, y, size)) = line_bounds(&lines[host].glyphs) {
-            lines[host].left = left;
-            lines[host].right = right;
-            lines[host].y = y;
-            lines[host].size = size;
-        }
-        drop[index] = true;
-    }
+    // Raised affiliation marks for several authors share one baseline, so the
+    // run is wider than any one name. Attach each cluster to the name on its
+    // left instead of dropping the whole run.
     let mut index = 0;
-    lines.retain(|_| {
-        let keep = !drop[index];
+    while index < lines.len() {
+        if !is_marker_line(&lines[index]) {
+            index += 1;
+            continue;
+        }
+        let clusters = marker_clusters_on_line(&lines[index]);
+        if clusters.len() <= 1 {
+            if let Some(host) = marker_host(index, lines) {
+                let markers = std::mem::take(&mut lines[index].glyphs);
+                seat_markers_on_host(&mut lines[host], markers);
+                lines.remove(index);
+                continue;
+            }
+            index += 1;
+            continue;
+        }
+        let mut leftover = Vec::new();
+        let mut attached = false;
+        for cluster in clusters {
+            let host = marker_cluster_host(&cluster, index, lines);
+            if let Some(host) = host {
+                seat_markers_on_host(&mut lines[host], cluster);
+                attached = true;
+            } else {
+                leftover.extend(cluster);
+            }
+        }
+        if leftover.is_empty() && attached {
+            lines.remove(index);
+            continue;
+        }
+        if attached {
+            lines[index].glyphs = leftover;
+            lines[index].text = line_text(&lines[index].glyphs);
+            if let Some((left, right, y, size)) = line_bounds(&lines[index].glyphs) {
+                lines[index].left = left;
+                lines[index].right = right;
+                lines[index].y = y;
+                lines[index].size = size;
+            }
+        }
         index += 1;
-        keep
-    });
+    }
+}
+
+fn seat_markers_on_host<'a>(host: &mut VisualLine<'a>, markers: Vec<&'a Glyph>) {
+    host.glyphs.extend(markers);
+    host.glyphs
+        .sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    host.text = line_text(&host.glyphs);
+    if let Some((left, right, y, size)) = line_bounds(&host.glyphs) {
+        host.left = left;
+        host.right = right;
+        host.y = y;
+        host.size = size;
+    }
+}
+
+fn marker_clusters_on_line<'a>(line: &VisualLine<'a>) -> Vec<Vec<&'a Glyph>> {
+    let mut glyphs = line.glyphs.clone();
+    glyphs.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    let mut clusters: Vec<Vec<&Glyph>> = Vec::new();
+    for glyph in glyphs {
+        let gap_limit = glyph.font_size.max(1.0) * 0.9;
+        if let Some(cluster) = clusters.last_mut() {
+            let prev = cluster[cluster.len() - 1];
+            let gap = glyph.matrix[4] - prev.bbox[2].max(prev.matrix[4]);
+            if gap <= gap_limit {
+                cluster.push(glyph);
+                continue;
+            }
+        }
+        clusters.push(vec![glyph]);
+    }
+    clusters
+}
+
+fn marker_cluster_host(
+    cluster: &[&Glyph],
+    marker_index: usize,
+    lines: &[VisualLine<'_>],
+) -> Option<usize> {
+    let left = cluster
+        .iter()
+        .map(|glyph| glyph.bbox[0].min(glyph.matrix[4]))
+        .fold(f32::MAX, f32::min);
+    let right = cluster
+        .iter()
+        .map(|glyph| glyph.bbox[2].max(glyph.matrix[4]))
+        .fold(f32::MIN, f32::max);
+    let y = cluster.iter().map(|glyph| glyph.matrix[5]).sum::<f32>() / cluster.len() as f32;
+    let mark_size = cluster
+        .iter()
+        .map(|glyph| glyph.font_size)
+        .fold(1.0f32, f32::max);
+    let page = cluster[0].page_index;
+    let mut best: Option<(usize, f32)> = None;
+    for (other_index, other) in lines.iter().enumerate() {
+        if other_index == marker_index || other.page != page || is_marker_line(other) {
+            continue;
+        }
+        let dy = y - other.y;
+        let size = other.size.max(1.0);
+        if dy < size * 0.12 || dy > size * 0.9 {
+            continue;
+        }
+        if mark_size > size * 0.85 {
+            continue;
+        }
+        if left < other.left - size || right > other.right + size * 1.8 {
+            continue;
+        }
+        let near = cluster.iter().all(|mark| {
+            other.glyphs.iter().any(|glyph| {
+                (mark.matrix[4] - glyph.bbox[0].max(glyph.bbox[2])).abs() <= size * 1.6
+                    || (mark.matrix[4] >= glyph.matrix[4] - size
+                        && mark.matrix[4] <= glyph.bbox[0].max(glyph.bbox[2]) + size)
+            })
+        });
+        if !near {
+            continue;
+        }
+        if best.is_none_or(|(_, best_dy)| dy < best_dy) {
+            best = Some((other_index, dy));
+        }
+    }
+    best.map(|(host, _)| host)
 }
 
 fn marker_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
@@ -3369,7 +3472,10 @@ fn marker_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
             continue;
         }
         let span = other.right - other.left;
-        if line.left < other.left - size || line.right > other.right + size {
+        // A two-glyph affiliation (`12`, `2*`) can finish about a point past
+        // `right + size`. A larger slack joined unrelated marks and split
+        // hyphenated paragraphs.
+        if line.left < other.left - size || line.right > other.right + size + 1.5 {
             continue;
         }
         if span < size {
@@ -9877,6 +9983,60 @@ mod tests {
         assert!(segs[0].text.contains('∗'), "{}", segs[0].text);
         assert!(segs[0].glyph_ids.contains(&1));
         assert!(segs[0].glyph_ids.contains(&2));
+    }
+
+    #[test]
+    fn affiliation_marks_on_one_baseline_join_each_author() {
+        // Two names share one raised marker row. The row is wider than either
+        // name, so each cluster has to join the name on its left.
+        let mut glyphs = Vec::new();
+        let mut id = 0u32;
+        let mut push_run = |text: &str, x: f32, y: f32, size: f32, width: f32, font: &str| {
+            let mut at = x;
+            for ch in text.chars() {
+                let mut item = glyph(id, at, y, &ch.to_string(), false);
+                id += 1;
+                item.font_name = font.into();
+                item.font_size = size;
+                item.bbox = [at, y, at + width, y + size];
+                item.matrix = [size, 0.0, 0.0, size, at, y];
+                glyphs.push(item);
+                at += width;
+            }
+        };
+        // Two-glyph marks (`12`, `2*`) run just past `name.right + size`.
+        push_run("Zhang", 72.0, 100.0, 10.0, 7.6, "NimbusRomNo9L-Medi");
+        push_run("12", 111.0, 103.6, 7.0, 5.2, "CMR7");
+        push_run("Wang", 150.0, 100.0, 10.0, 8.0, "NimbusRomNo9L-Medi");
+        push_run("2*", 183.0, 103.6, 7.0, 5.2, "CMR7");
+        let segs = segment_glyphs(&glyphs);
+        let texts: Vec<_> = segs.iter().map(|item| item.text.as_str()).collect();
+        assert!(
+            segs.iter().any(|item| {
+                item.text.contains("Zhang")
+                    && item.glyph_ids.contains(&5)
+                    && item.glyph_ids.contains(&6)
+            }),
+            "first author lost the marks: {texts:?}"
+        );
+        assert!(
+            segs.iter().any(|item| {
+                item.text.contains("Wang")
+                    && item.glyph_ids.contains(&11)
+                    && item.glyph_ids.contains(&12)
+            }),
+            "second author lost the marks: {texts:?}"
+        );
+        assert!(
+            segs.iter().all(|item| {
+                let mark_only = item
+                    .glyph_ids
+                    .iter()
+                    .all(|id| matches!(id, 5 | 6 | 11 | 12));
+                !mark_only
+            }),
+            "marks stayed a segment of their own: {texts:?}"
+        );
     }
 
     #[test]
