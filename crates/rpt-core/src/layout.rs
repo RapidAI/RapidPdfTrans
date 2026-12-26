@@ -1026,6 +1026,11 @@ pub(crate) fn wrap_text_holes(
         }
     }
     snap_line_compounds(&mut lines, max_width, size, font, holes);
+    pull_wrapped_closers(&mut lines);
+    lines.retain(|line| {
+        line.chars()
+            .any(|ch| ch == '\u{3000}' || !ch.is_whitespace())
+    });
     let mut lines = move_opening_brackets(lines);
     // A formula hole disables hanging punctuation, so `实现。` wraps as
     // `实现` / `。` on the run-in path. The fit path already absorbs that
@@ -1267,6 +1272,28 @@ pub(crate) fn apply_formula_hole_widths(
             }
         }
         index = end;
+    }
+}
+
+/// Move a closer that wrapped onto the next line, including one that sits
+/// after a space (`LTR` / `）模型`). The closer stays with the previous line.
+fn pull_wrapped_closers(lines: &mut Vec<String>) {
+    for index in 1..lines.len() {
+        let next: Vec<char> = lines[index].chars().collect();
+        let mut moved = String::new();
+        let mut cursor = 0usize;
+        while cursor < next.len() && next[cursor] == ' ' {
+            cursor += 1;
+        }
+        while cursor < next.len() && !break_before(next[cursor]) {
+            moved.push(next[cursor]);
+            cursor += 1;
+        }
+        if moved.is_empty() {
+            continue;
+        }
+        lines[index - 1].push_str(&moved);
+        lines[index] = next[cursor..].iter().collect();
     }
 }
 
@@ -1891,6 +1918,11 @@ fn can_break_at(chars: &[char], sticky: &[bool], end: usize) -> bool {
         && !is_cjk_body(chars[prev - 1])
         && !chars[prev - 1].is_ascii_punctuation()
     {
+        return false;
+    }
+    // `从左到右（ LTR ）` — a space before `）` is still a break in front of
+    // the closer. The next line would open on `）`.
+    if next < chars.len() && !break_before(chars[next]) {
         return false;
     }
     can_break(chars[end - 1], chars[end])
@@ -3998,6 +4030,59 @@ mod tests {
             wide_lines.iter().any(|line| line.contains("15\u{3000}")),
             "the wide hole was split: {wide_lines:?}"
         );
+    }
+
+    #[test]
+    fn a_latin_run_does_not_leave_a_fullwidth_closer_on_the_next_line() {
+        let text = "对于SQuAD，直观上很清楚，从左到右（LTR）模型在词元预测方面表现不佳，因为词元级隐藏状态没有右侧上下文。";
+        let bytes = crate::font::load_cjk_font().expect("cjk font");
+        let codes: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
+        let font = crate::font::subset_ttf(&bytes, &codes).expect("subset");
+        for width in [200.0, 208.0, 216.0, 222.0, 230.0, 240.0, 250.0] {
+            let lines = wrap_text(text, 9.82, width, width, &font).expect("wrap");
+            assert!(
+                lines.iter().skip(1).all(|line| !line.starts_with('）')),
+                "width {width} opened a line on ）: {lines:?}"
+            );
+        }
+        // Spaces around a Latin run used to make the wrap legal in front of
+        // the space, and the next line then opened on `）`.
+        let spaced = "对于 SQuAD ，直观上很清楚，从左到右（ LTR ）模型在词元预测方面表现不佳，因为词元级隐藏状态没有右侧上下文。";
+        let spaced_codes: Vec<u32> = spaced.chars().map(|ch| ch as u32).collect();
+        let spaced_font = crate::font::subset_ttf(&bytes, &spaced_codes).expect("subset");
+        for width in [200.0, 208.5, 216.0, 218.3, 222.0, 230.0, 240.0, 250.0] {
+            let lines = wrap_text(spaced, 9.82, width, width, &spaced_font).expect("wrap");
+            assert!(
+                lines.iter().skip(1).all(|line| {
+                    !line.trim_start().starts_with('）') && !line.trim_start().starts_with(')')
+                }),
+                "spaced width {width} opened a line on a closer: {lines:?}"
+            );
+        }
+        let holed = "并使用得分最高的跨度（其中 j 00\u{3000}）作为预测。训练目标为正确起始位置和结束位置的对数似然之和。";
+        let holed_codes: Vec<u32> = holed.chars().map(|ch| ch as u32).collect();
+        let holed_font = crate::font::subset_ttf(&bytes, &holed_codes).expect("subset");
+        let mut holes = HashMap::default();
+        holes.insert(0, 28.0);
+        for width in [180.0, 200.0, 220.0, 240.0] {
+            let lines =
+                wrap_text_holes(holed, 9.82, width, width, &holed_font, &holes).expect("wrap");
+            assert!(
+                lines
+                    .iter()
+                    .skip(1)
+                    .all(|line| !line.trim_start().starts_with('）')),
+                "hole width {width} opened a line on ）: {lines:?}"
+            );
+        }
+        let cover = cover_font(text);
+        for width in [180.0, 190.0, 200.0, 210.0, 220.0] {
+            let lines = wrap_text(text, 10.0, width, width, &cover).expect("wrap");
+            assert!(
+                lines.iter().skip(1).all(|line| !line.starts_with('）')),
+                "cover width {width} opened a line on ）: {lines:?}"
+            );
+        }
     }
 }
 

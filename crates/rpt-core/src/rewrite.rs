@@ -642,7 +642,10 @@ fn rewrite_translation_once(
         .glyphs
         .iter()
         .filter(|glyph| {
-            glyph.unicode.trim().is_empty()
+            // A mapped space also trims to empty. Figure interiors are full of
+            // those spaces, and treating them as textless marks kept every
+            // body line whose baseline sat near the drawing in English.
+            textless_mark(glyph)
                 && !glyph.invisible
                 && !in_segments.contains(&glyph.id)
                 && !glyph.font_name.to_ascii_uppercase().contains("CMEX")
@@ -1938,7 +1941,7 @@ fn drawn_over_kept_source(
         .iter()
         .filter(|glyph| {
             kept_ids.contains(&glyph.id)
-                && !glyph.invisible
+                && !unpainted_glyph(glyph)
                 && glyph.unicode.chars().any(char::is_alphanumeric)
                 && (!erased.contains(&glyph.id) || moved.contains_key(&glyph.id))
         })
@@ -2002,7 +2005,7 @@ fn drawn_over_script_ink(
         .glyphs
         .iter()
         .filter(|glyph| {
-            !glyph.invisible
+            !unpainted_glyph(glyph)
                 && glyph.unicode.chars().any(|ch| !ch.is_whitespace() && !is_han_char(ch))
                 && (!erased.contains(&glyph.id) || moved.contains_key(&glyph.id))
         })
@@ -2065,6 +2068,23 @@ fn drawn_over_script_ink(
 /// tighter). Two Latin draws on one baseline are kerning, not a hit. The
 /// drawn line owning the Chinese glyph falls back; the other side is named
 /// when it is drawn too, so the smaller paragraph is chosen.
+///
+/// Invisible ink and definitely clipped glyphs are not painted. A translated
+/// line that shares their box is not an overlap.
+fn unpainted_glyph(glyph: &Glyph) -> bool {
+    glyph.invisible || (glyph.clipped && !glyph.clip_uncertain)
+}
+
+/// A raised affiliation mark: a short digit or star run, not a body word.
+fn affiliation_mark_glyph(glyph: &Glyph) -> bool {
+    let text = glyph.unicode.trim();
+    !text.is_empty()
+        && text.chars().count() <= 2
+        && text.chars().all(|ch| {
+            ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '#')
+        })
+}
+
 /// Where a glyph's ink lies. The extracted box is an em from 0.2 em under
 /// the origin. A TeX extension-font glyph (`⌊`, a big `(`, `∑`) hangs from
 /// its origin instead: its ink runs an em or more down and barely rises.
@@ -2101,7 +2121,7 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
         glyphs
             .iter()
             .filter(|glyph| {
-                !glyph.invisible
+                !unpainted_glyph(glyph)
                     && !glyph.unicode.trim().is_empty()
                     && !glyph.unicode.chars().any(is_han_char)
                     && !glyph.font_name.contains("RPTCJK")
@@ -2199,7 +2219,7 @@ fn painted_ink_collisions(
     let source_box: HashMap<u32, ([f32; 4], f32, f32)> = source
         .glyphs
         .iter()
-        .filter(|glyph| !glyph.invisible && !glyph.unicode.trim().is_empty())
+        .filter(|glyph| !unpainted_glyph(glyph) && !glyph.unicode.trim().is_empty())
         .map(|glyph| (glyph.id, (ink_box(glyph), glyph.matrix[5], glyph.font_size.abs())))
         .collect();
     // A box the replaced source line's main-baseline glyphs already crossed
@@ -2225,7 +2245,7 @@ fn painted_ink_collisions(
     let drawn_face = |glyph: &Glyph| glyph.font_name.contains("RPTCJK");
     let mut boxes: Vec<(&Glyph, [f32; 4])> = Vec::new();
     for glyph in &painted.glyphs {
-        if glyph.invisible {
+        if unpainted_glyph(glyph) {
             continue;
         }
         let font = glyph.font_name.to_ascii_uppercase();
@@ -11564,7 +11584,7 @@ fn pull_opening_punctuation(lines: &mut [Drawn]) {
             .filter(|&other| {
                 other != index
                     && lines[other].page == page
-                    && same_glyph_ids(&lines[other].glyph_ids, &ids)
+                    && paragraph_ids(&lines[other].glyph_ids, &ids)
                     && lines[other].y > y + size * 0.4
                     && lines[other].y - y <= size * 1.8
                     && lines[other].text.chars().any(is_han_char)
@@ -11845,7 +11865,9 @@ fn audit_kept_math_overlap(
         .glyphs
         .iter()
         .filter(|glyph| {
-            !glyph.invisible && !glyph.unicode.trim().is_empty() && is_math_font(&glyph.font_name)
+            !unpainted_glyph(glyph)
+                && !glyph.unicode.trim().is_empty()
+                && is_math_font(&glyph.font_name)
         })
         // An erased glyph is painted only where a shift put it. An erased
         // `∼` whose line reads `~` was not drawn at all, and neither is the
@@ -11884,6 +11906,12 @@ fn audit_kept_math_overlap(
                 let wide = right.min(gx1) - left.max(gx0);
                 let tall = high.min(gy1) - low.max(gy0);
                 if wide > 1.5 && tall > size * 0.3 {
+                    // The source label already sat on this math box. A
+                    // translation drawn in the same slot is the same
+                    // preexisting padding, not a new collision.
+                    if source_line_already_crossed_math(line, glyph, extraction, wide, tall) {
+                        continue;
+                    }
                     hit = Some((*ch, glyph, wide));
                     break;
                 }
@@ -11910,6 +11938,55 @@ fn audit_kept_math_overlap(
         }
     }
     notes
+}
+
+/// True when the source glyphs of `line` already crossed `math` about as
+/// deeply as the drawn translation does. Arrow labels sit in the padded box
+/// of the operator under them; translating the label in place is not a new hit.
+fn source_line_already_crossed_math(
+    line: &Drawn,
+    math: &Glyph,
+    extraction: &Extraction,
+    wide: f32,
+    tall: f32,
+) -> bool {
+    if line.glyph_ids.is_empty() {
+        return false;
+    }
+    let mx0 = math.bbox[0].min(math.bbox[2]);
+    let mx1 = math.bbox[0].max(math.bbox[2]);
+    let my0 = math.bbox[1].min(math.bbox[3]);
+    let my1 = math.bbox[1].max(math.bbox[3]);
+    let mut union: Option<[f32; 4]> = None;
+    for id in &line.glyph_ids {
+        let Some(src) = extraction.glyphs.iter().find(|glyph| glyph.id == *id) else {
+            continue;
+        };
+        if unpainted_glyph(src) {
+            continue;
+        }
+        let box_ = [
+            src.bbox[0].min(src.bbox[2]),
+            src.bbox[1].min(src.bbox[3]),
+            src.bbox[0].max(src.bbox[2]),
+            src.bbox[1].max(src.bbox[3]),
+        ];
+        union = Some(match union {
+            Some(have) => [
+                have[0].min(box_[0]),
+                have[1].min(box_[1]),
+                have[2].max(box_[2]),
+                have[3].max(box_[3]),
+            ],
+            None => box_,
+        });
+    }
+    let Some(src) = union else {
+        return false;
+    };
+    let overlap_w = src[2].min(mx1) - src[0].max(mx0);
+    let overlap_h = src[3].min(my1) - src[1].max(my0);
+    overlap_w > 1.0 && overlap_h > 0.5 && overlap_h + 0.8 >= tall && overlap_w + 1.2 >= wide
 }
 
 /// These classes fail `rpt translate`. Tofu and stray marks do not.
@@ -12382,6 +12459,12 @@ fn unholed_formula_line_ids(glyphs: &[&Glyph], display: &HashSet<u32>) -> HashSe
     ids
 }
 
+/// A mark with no readable text. A mapped space is not one: its unicode is
+/// whitespace, and figure drawings carry many of those on nearby baselines.
+fn textless_mark(glyph: &Glyph) -> bool {
+    glyph.unicode.is_empty() || (glyph.unmapped && glyph.unicode.chars().all(char::is_whitespace))
+}
+
 /// Lines of a sentence that pass over a textless mark no segment carries
 /// (`●_{[a,b]} φ`). The mark stays where it is, so the line keeps its source.
 fn unmapped_mark_line_ids(
@@ -12391,6 +12474,9 @@ fn unmapped_mark_line_ids(
 ) -> HashSet<u32> {
     let mut ids = HashSet::default();
     for mark in marks {
+        if !textless_mark(mark) {
+            continue;
+        }
         let line: Vec<&&Glyph> = glyphs
             .iter()
             .filter(|glyph| {
@@ -12408,7 +12494,27 @@ fn unmapped_mark_line_ids(
             .map(|g| g.bbox[0].max(g.bbox[2]))
             .fold(f32::MIN, f32::max);
         let mid = (mark.bbox[0] + mark.bbox[2]) * 0.5;
-        if line.len() >= 2 && mid > left && mid < right {
+        if line.len() < 2 || mid <= left || mid >= right {
+            continue;
+        }
+        // The mark has to sit on this line's ink, not merely inside the span
+        // of a full-width caption that happens to share the baseline band.
+        let size = line
+            .iter()
+            .map(|glyph| glyph.font_size)
+            .fold(1.0f32, f32::max)
+            .max(1.0);
+        let near = line.iter().any(|glyph| {
+            let gap = if mid < glyph.bbox[0].min(glyph.matrix[4]) {
+                glyph.bbox[0].min(glyph.matrix[4]) - mid
+            } else if mid > glyph.bbox[2].max(glyph.matrix[4]) {
+                mid - glyph.bbox[2].max(glyph.matrix[4])
+            } else {
+                0.0
+            };
+            gap <= size * 0.8
+        });
+        if near {
             ids.extend(line.iter().map(|g| g.id));
         }
     }
@@ -21365,6 +21471,11 @@ fn adopt_unchanged_body_lines(
             .iter()
             .map(|&index| &extraction.glyphs[index])
             .collect();
+        // Raised affiliation marks for several names share one baseline.
+        // Redrawing that baseline packs every mark from the first x.
+        if glyphs.iter().all(|glyph| affiliation_mark_glyph(glyph)) {
+            continue;
+        }
         // The source often has no space character. Word spaces are TJ kerning
         // or a Td gap. Joining the unicode paints `AttentionIsAllYouNeed`.
         let text = spaced_glyph_run(&glyphs);
@@ -42983,6 +43094,32 @@ mod tests {
     }
 
     #[test]
+    fn a_mapped_figure_space_is_not_a_textless_mark() {
+        let mut space = math_glyph(1, 58.0, 437.4, " ", false);
+        space.font_name = "Helvetica".into();
+        assert!(!textless_mark(&space));
+        let mut mark = math_glyph(2, 58.0, 437.4, "", false);
+        mark.unmapped = true;
+        mark.font_name = "WASY10".into();
+        assert!(textless_mark(&mark));
+
+        let body = math_glyph(3, 55.0, 437.4, "G", false);
+        let next = math_glyph(4, 68.0, 437.4, "r", false);
+        let line = [&body, &next];
+        let display = HashSet::default();
+        let kept = unmapped_mark_line_ids(&line, &display, &[&space]);
+        assert!(
+            kept.is_empty(),
+            "a figure space kept the body line: {kept:?}"
+        );
+        let kept = unmapped_mark_line_ids(&line, &display, &[&mark]);
+        assert!(
+            kept.contains(&3) && kept.contains(&4),
+            "a textless mark on the line was ignored: {kept:?}"
+        );
+    }
+
+    #[test]
     fn layout_failures_are_line_punctuation_figure_text_gaps_and_qed() {
         let mut comma = test_draw(160.0, 386.0, 10.0, "，依此类推。", vec![1]);
         let count = comma.text.chars().count();
@@ -42996,7 +43133,6 @@ mod tests {
                 .any(|(_, note)| note.starts_with("line opens on punctuation")),
             "{opened:?}"
         );
-
         let mut gloss = test_draw(100.0, 400.0, 10.0, "每当", vec![]);
         gloss.widths = vec![10.0, 10.0];
         gloss.cids = vec![1, 2];
@@ -50652,6 +50788,64 @@ ET",
         around.gaps = vec![0.0, 0.0, 14.0, 0.0, 0.0, 0.0];
         let notes = audit_kept_math_overlap(&[around], &extraction, &erased, &[]);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_label_that_already_sat_on_a_math_box_is_not_a_new_overlap() {
+        // The source label's box already crossed the operator under it.
+        // Redrawing the same slot in Chinese is the same padding.
+        let mut label = math_glyph(1, 100.0, 469.0, "G", false);
+        label.bbox = [100.0, 467.6, 106.0, 474.6];
+        label.font_size = 7.0;
+        let mut arrow = math_glyph(2, 98.0, 463.4, "−", true);
+        arrow.bbox = [98.0, 461.4, 108.0, 471.3];
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs: vec![label, arrow],
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let mut drawn = test_draw(100.0, 469.0, 7.0, "接地", vec![1]);
+        drawn.widths = vec![6.3, 6.3];
+        drawn.gaps = vec![0.0];
+        let notes = audit_kept_math_overlap(&[drawn], &extraction, &HashSet::default(), &[]);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    #[test]
+    fn a_clipped_glyph_is_not_painted_ink() {
+        let mut hidden = math_glyph(2, 80.0, 418.8, "C", false);
+        hidden.clipped = true;
+        hidden.font_size = 5.7;
+        hidden.bbox = [80.0, 417.0, 86.0, 423.0];
+        let source_line = math_glyph(1, 55.0, 418.8, "T", false);
+        let painted_han = {
+            let mut glyph = math_glyph(9, 55.0, 418.8, "建", false);
+            glyph.font_name = "RPTCJK-RPT2".into();
+            glyph.bbox = [55.0, 417.0, 90.0, 427.0];
+            glyph
+        };
+        let source = Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs: vec![source_line, hidden.clone()],
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let painted = Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs: vec![painted_han, hidden],
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let drawn = test_draw(55.0, 418.8, 10.0, "第一阶段建立", vec![1]);
+        let hits = painted_ink_collisions(&[drawn], &painted, &source);
+        assert!(
+            hits.is_empty(),
+            "clipped ink counted as a collision: {hits:?}"
+        );
     }
 
     #[test]
