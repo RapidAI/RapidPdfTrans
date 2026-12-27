@@ -6836,10 +6836,14 @@ fn continues_paragraph(upper: &VisualLine<'_>, lower: &VisualLine<'_>, measure: 
     // starts with a word and then a formula (`version. We write [N] = …`,
     // `to x + y = z`) is still the sentence above it.
     let prose_tail = prose_formula_tail(upper, lower);
-    if !hyphen && line_has_formula(upper) {
+    // `For example, at a = 5/12 … and W_B ≈` / `0.999526. Although W_B > …`
+    // and `The two equalities are exactly` / `Φ(t) = … Also …` are one
+    // sentence. The wrap is formula-heavy, but it still carries the words.
+    let formula_wrap = formula_wrap_continues_sentence(upper, lower);
+    if !hyphen && line_has_formula(upper) && !formula_wrap {
         return false;
     }
-    if !hyphen && line_has_formula(lower) && !prose_tail {
+    if !hyphen && line_has_formula(lower) && !prose_tail && !formula_wrap {
         return false;
     }
     let size = upper.size.max(lower.size).max(1.0);
@@ -7253,6 +7257,29 @@ fn prose_formula_tail(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
     )
 }
 
+/// An unfinished sentence whose next line is formula-heavy but still has
+/// the prose that finishes it. A display equation after a finished sentence
+/// stays its own block.
+fn formula_wrap_continues_sentence(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
+    if sentence_end(upper.text.trim_end()) {
+        return false;
+    }
+    let prose = |line: &VisualLine<'_>| {
+        line.glyphs
+            .iter()
+            .filter(|glyph| !math_font_glyph(glyph))
+            .map(|glyph| {
+                glyph
+                    .unicode
+                    .chars()
+                    .filter(|ch| ch.is_ascii_alphabetic())
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    prose(upper) >= 8 && prose(lower) >= 8
+}
+
 fn line_has_formula(line: &VisualLine<'_>) -> bool {
     let mut math = 0usize;
     let mut letters = 0usize;
@@ -7640,7 +7667,14 @@ fn math_script_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         }
         if numeral
             && (line.size >= other.size.max(1.0) * 0.85
-                || !script_sits_on_math(line, other, other.size.max(1.0)))
+                || !(script_sits_on_math(line, other, other.size.max(1.0))
+                    // `log_2`: the subscript is the text face, lowered onto
+                    // the operator. A raised footnote stays off this path.
+                    || (line.y < other.y
+                        && numeral_follows_letter(line, other, other.size.max(1.0)))
+                    // `10^{−4}`: the exponent is the text face, raised onto a
+                    // digit. The math-font test never sees that base.
+                    || numeral_follows_formula_atom(line, other, other.size.max(1.0))))
         {
             continue;
         }
@@ -7660,7 +7694,11 @@ fn math_script_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         // `W^O` is a one-glyph superscript. The prose line above also covers
         // that x, but the base is the math letter on the short line below.
         let on_math = script_sits_on_math(line, other, size);
-        if letters < 16 && !display_equation_glyphs(&other.glyphs) && !on_math {
+        // `10^{−4}` and `)^{-1}` sit on a short formula line. The host has
+        // fewer than 16 letters and the digits are the text face, so the
+        // math-font test never fires and the exponent became its own segment.
+        let on_formula_atom = numeral && numeral_follows_formula_atom(line, other, size);
+        if letters < 16 && !display_equation_glyphs(&other.glyphs) && !on_math && !on_formula_atom {
             continue;
         }
         // A radical sits about one em above its radicand. The line above can
@@ -7739,14 +7777,68 @@ fn is_math_mark(text: &str) -> bool {
 }
 
 /// `(1)`, `2`, `(t+1)` minus letters: a short run of digits, brackets and
-/// signs with at least one digit.
+/// signs with at least one digit. `−51/40` is the same kind of script: the
+/// digits are the text face and `/` is an operator, so the math-font test
+/// never sees a symbol and the exponent was left on its own line.
 fn is_numeral_script(line: &VisualLine<'_>) -> bool {
-    (1..=6).contains(&line.glyphs.len())
+    (1..=8).contains(&line.glyphs.len())
         && line.text.chars().any(|ch| ch.is_ascii_digit())
-        && line
-            .text
+        && line.text.chars().all(|ch| {
+            ch.is_ascii_digit() || ch.is_whitespace() || "()[]+−-/,′".contains(ch)
+        })
+}
+
+/// The numeral starts immediately after a digit, letter, or closing delimiter
+/// of the host (`−4` of `10^{−4}`, `−1` of `(s+10)^{−1}`).
+fn numeral_follows_formula_atom(script: &VisualLine<'_>, host: &VisualLine<'_>, size: f32) -> bool {
+    let Some(first) = script
+        .glyphs
+        .iter()
+        .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]))
+    else {
+        return false;
+    };
+    let size = size.max(1.0);
+    if (script.y - host.y).abs() < size * 0.08 {
+        return false;
+    }
+    // Raised onto a digit or a closing delimiter only. A letter base is
+    // already handled by `numeral_follows_letter`, and a lowered mark is a
+    // subscript. Matching every nearby letter glued unrelated numerals into
+    // the sentence and left the page uncovered.
+    if script.y <= host.y {
+        return false;
+    }
+    host.glyphs.iter().any(|base| {
+        base.unicode
             .chars()
-            .all(|ch| ch.is_ascii_digit() || ch.is_whitespace() || "()[]+−-,′".contains(ch))
+            .any(|ch| ch.is_ascii_digit() || matches!(ch, ')' | ']' | '}'))
+            && base.font_size > first.font_size * 1.05
+            && {
+                let gap = first.matrix[4] - base.bbox[0].max(base.bbox[2]);
+                gap >= -size * 0.25 && gap <= size * 0.45
+            }
+    })
+}
+
+/// The numeral starts immediately after a letter of the host (`2` of `log_2`).
+fn numeral_follows_letter(script: &VisualLine<'_>, host: &VisualLine<'_>, size: f32) -> bool {
+    let Some(first) = script
+        .glyphs
+        .iter()
+        .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]))
+    else {
+        return false;
+    };
+    let size = size.max(1.0);
+    host.glyphs.iter().any(|base| {
+        base.unicode.chars().any(|ch| ch.is_alphabetic())
+            && base.font_size > first.font_size * 1.05
+            && {
+                let gap = first.matrix[4] - base.bbox[0].max(base.bbox[2]);
+                gap >= -size * 0.2 && gap <= size * 0.45
+            }
+    })
 }
 
 /// `early` in `𝑝^early`: one short lowercase word.
@@ -7903,6 +7995,13 @@ fn next_formula_shard(lines: &[VisualLine<'_>], index: usize) -> Option<usize> {
         script.page == left.page
             && (is_extended_formula_script(script, body)
                 || is_math_script(script)
+                // `O(T^{−51/40})` leaves a hole after a math letter. A numeral
+                // elsewhere on the line is not that exponent.
+                || (is_numeral_script(script)
+                    && script.size < left.size * 0.85
+                    && script.y > left.y + left.size * 0.08
+                    && fills_hole(script)
+                    && left.glyphs.iter().any(|glyph| math_font_glyph(glyph)))
                 || (is_word_script(script)
                     && script.size < size * 0.85
                     && word_script_follows_math(script, left, size)))
@@ -10116,6 +10215,94 @@ mod tests {
         assert!(segs[0].text.contains('∗'), "{}", segs[0].text);
         assert!(segs[0].glyph_ids.contains(&1));
         assert!(segs[0].glyph_ids.contains(&2));
+    }
+
+    #[test]
+    fn a_text_face_exponent_stays_in_the_sentence() {
+        // 38130 p1: `O(T^{−51/40})` sets the exponent in the text face plus
+        // a slash. Left on its own line, the paragraph split and the Chinese
+        // painted over the kept exponent.
+        let mut glyphs = Vec::new();
+        let words = "the error of O(T) uniformly over all dimensions";
+        let mut x = 72.0;
+        let mut exponent_at = 0.0;
+        for (index, ch) in words.chars().enumerate() {
+            let mut glyph = wide(index as u32, x, 200.0, &ch.to_string(), 5.0, 9.0);
+            glyph.font_name = "TeXGyreTermesX-Regular".into();
+            if ch == 'O' || ch == 'T' {
+                glyph.font_name = "NewTXMI".into();
+            }
+            glyphs.push(glyph);
+            x += 5.0;
+            if ch == 'T' {
+                exponent_at = x + 0.4;
+                x += 21.0;
+            }
+        }
+        let exponent = "−51/40";
+        let mut ex = exponent_at;
+        for (offset, ch) in exponent.chars().enumerate() {
+            let mut glyph = wide(100 + offset as u32, ex, 203.3, &ch.to_string(), 3.4, 6.6);
+            glyph.font_name = if ch == '−' || ch == '/' {
+                "txsys".into()
+            } else {
+                "TeXGyreTermesX-Regular".into()
+            };
+            glyphs.push(glyph);
+            ex += 3.4;
+        }
+        let segs = segment_glyphs(&glyphs);
+        let texts: Vec<_> = segs.iter().map(|segment| segment.text.as_str()).collect();
+        assert_eq!(segs.len(), 1, "the exponent split the sentence: {texts:?}");
+        assert!(
+            segs[0].glyph_ids.iter().any(|id| *id >= 100),
+            "the exponent left the sentence: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_text_face_exponent_on_a_short_formula_line_stays_in_the_sentence() {
+        // 38130 p4: `10^{−4}` and `(…)^{−1}` set the exponents in the text
+        // face. The host line has only a few letters, so the exponents were
+        // split off and the Chinese continuation painted through them.
+        let mut glyphs = Vec::new();
+        let words = "the choice of 10 and (s+10) suffices here";
+        let mut x = 72.0;
+        let mut ten_at = 0.0;
+        let mut paren_at = 0.0;
+        for (index, ch) in words.chars().enumerate() {
+            let mut glyph = wide(index as u32, x, 200.0, &ch.to_string(), 5.0, 9.0);
+            glyph.font_name = "TeXGyreTermesX-Regular".into();
+            glyphs.push(glyph);
+            x += 5.0;
+            if ch == '0' && ten_at == 0.0 && x > 72.0 + 5.0 * 14.0 {
+                ten_at = x;
+                x += 8.0;
+            }
+            if ch == ')' {
+                paren_at = x;
+                x += 8.0;
+            }
+        }
+        for (offset, (ch, at)) in [('−', ten_at), ('4', ten_at + 3.4), ('−', paren_at), ('1', paren_at + 3.4)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut glyph = wide(100 + offset as u32, at, 203.3, &ch.to_string(), 3.4, 6.6);
+            glyph.font_name = if ch == '−' {
+                "txsys".into()
+            } else {
+                "TeXGyreTermesX-Regular".into()
+            };
+            glyphs.push(glyph);
+        }
+        let segs = segment_glyphs(&glyphs);
+        let texts: Vec<_> = segs.iter().map(|segment| segment.text.as_str()).collect();
+        assert_eq!(segs.len(), 1, "the exponents split the sentence: {texts:?}");
+        assert!(
+            segs[0].glyph_ids.iter().filter(|id| **id >= 100).count() == 4,
+            "an exponent left the sentence: {texts:?}"
+        );
     }
 
     #[test]

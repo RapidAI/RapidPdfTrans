@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Newtx inline formulas keep their digits and relations in one hole, a body paragraph or section heading between two ruled tables stays prose, and a display line with a short roman label is not translated.
+- A text-face exponent such as `−51/40` stays in its sentence, and a shortened paragraph is not pulled up onto a kept run-in label on the next paragraph's first baseline.
+- A paragraph that was pushed down also pushes the next block in its column, text-face exponents on a short formula line stay in that sentence, and a saved translation is reholed from its glyphs when the hole count changes.
+- A formula wrap that still carries the sentence stays in that paragraph, a display sum under the sentence stays with the equation, and a replayed translation keeps its Chinese when the saved holes only changed spelling.
 - LLM settings fall back to `OPENAI_API_KEY`, `OPENAI_BASE_URL`, and `OPENAI_MODEL` when no `RPT_LLM_*` variable is set. Flags win, then `RPT_LLM_*`; the groups are never mixed, and a missing `OPENAI_BASE_URL` or `OPENAI_MODEL` is an error naming the variable.
 - `skills/rapidpdftrans/SKILL.md` is an agent skill for `rpt translate`; `skills/install.sh` installs it in one command (see README).
 - A translated line that runs into a kept math atom on its baseline is narrowed by up to a fifth to end in front of it, instead of falling back to English.

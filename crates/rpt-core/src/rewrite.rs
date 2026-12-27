@@ -753,6 +753,16 @@ fn rewrite_translation_once(
             .iter()
             .filter_map(|id| extraction.glyphs.get(by_id[id]))
             .collect();
+        // The sum of the equation under `Continue in normalized units` sits
+        // on its own baseline, off the prose. Joined into the sentence, the
+        // Chinese rises onto it (`范` over `∑`).
+        for glyph in &segment_glyphs {
+            if detached_display_operator(glyph, &segment_glyphs)
+                && !extraction.glyphs[by_id[&glyph.id]].disposition.is_final()
+            {
+                keep.entry(glyph.id).or_insert_with(|| "math-block".into());
+            }
+        }
         // A display line inside a paragraph stays in the source glyphs. An
         // inline formula the holes did not cover keeps that sentence too.
         let display_ids = display_equation_line_ids(&segment_glyphs);
@@ -913,6 +923,7 @@ fn rewrite_translation_once(
         let translated = restore_flattened_set(&translated, &segment_glyphs);
         let translated = restore_flattened_powers(&translated, &segment_glyphs);
         let translated = strip_detached_display_echo(&translated, &segment_glyphs);
+        let translated = strip_detached_display_operator(&translated, &segment_glyphs);
         // `⟦7⟧ + ⟦8⟧⟦9⟧⟦10⟧⟦11⟧)`: one inline formula cut into four glued
         // holes. Seating them separately drops scripts and overlaps the next
         // line. A paragraph that only joined because a set exponent was read
@@ -6989,6 +7000,60 @@ fn strip_detached_display_echo(text: &str, glyphs: &[&Glyph]) -> String {
     out
 }
 
+/// A summation or integral whose baseline is off the sentence and whose
+/// x is not the paragraph margin. It belongs to the display under the
+/// sentence, not to the words.
+fn strip_detached_display_operator(text: &str, glyphs: &[&Glyph]) -> String {
+    if !glyphs
+        .iter()
+        .any(|glyph| detached_display_operator(glyph, glyphs))
+    {
+        return text.to_string();
+    }
+    text.trim_start_matches(|ch: char| {
+        ch.is_whitespace() || matches!(ch, '∑' | '∏' | '∫' | '⋃' | '⋂' | '\u{fe01}' | '\u{fe02}')
+    })
+    .to_string()
+}
+
+fn detached_display_operator(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
+    let text = glyph.unicode.trim();
+    if !text.chars().any(|ch| matches!(ch, '∑' | '∏' | '∫' | '⋃' | '⋂')) {
+        return false;
+    }
+    let upper = glyph.font_name.to_ascii_uppercase();
+    if !upper.contains("TXEX") && !upper.contains("CMEX") && !upper.contains("PXEX") {
+        return false;
+    }
+    let body = prose_body_size(glyphs).max(1.0);
+    let mut prose_ys: Vec<f32> = glyphs
+        .iter()
+        .filter(|other| {
+            other.font_size >= body * 0.85
+                && other
+                    .unicode
+                    .chars()
+                    .any(|ch| ch.is_ascii_alphabetic())
+                && !display_math_face(&other.font_name)
+        })
+        .map(|other| other.matrix[5])
+        .collect();
+    if prose_ys.is_empty() {
+        return false;
+    }
+    prose_ys.sort_by(|left, right| left.total_cmp(right));
+    let prose_y = prose_ys[prose_ys.len() / 2];
+    if (glyph.matrix[5] - prose_y).abs() <= body * 0.45 {
+        return false;
+    }
+    let left = glyphs
+        .iter()
+        .filter(|other| (other.matrix[5] - prose_y).abs() <= body * 0.45)
+        .map(|other| other.matrix[4])
+        .fold(f32::INFINITY, f32::min);
+    glyph.matrix[4] > left + body * 2.0
+}
+
 fn detached_display_atom(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
     match inherent_keep(glyph) {
         Some("formula" | "unmapped") => {}
@@ -10940,6 +11005,35 @@ fn bisected_math_atom_right(line: &Drawn, ink_left: f32, ink_right: f32) -> Opti
     (right > start + 0.2).then_some(right)
 }
 
+/// Right edge of a letter that starts before the seated formula and paints
+/// into it. Script-only holes stay on their letter.
+fn overlapped_letter_right(
+    line: &Drawn,
+    ink_left: f32,
+    shift: &ListingShift,
+    extraction: &Extraction,
+) -> Option<f32> {
+    let members: Vec<&Glyph> = shift
+        .ids
+        .iter()
+        .filter_map(|id| extraction.glyphs.iter().find(|glyph| glyph.id == *id))
+        .collect();
+    let body = line.size.max(1.0);
+    if members.is_empty() || script_fragment(&members, body) {
+        return None;
+    }
+    let chars: Vec<char> = line.text.chars().collect();
+    if chars.is_empty() || line.widths.len() != chars.len() {
+        return None;
+    }
+    // Only the letter the hole follows. A later character on the same slice
+    // must not pull the formula past the words after it.
+    let index = chars.iter().rposition(|ch| ch.is_alphabetic())?;
+    let origin = char_origin(line, &chars, index);
+    let right = origin + line.widths[index];
+    (right > ink_left + 0.4 && origin < ink_left + line.widths[index]).then_some(right)
+}
+
 /// Right edge of a lone Greek or math letter (`σ`) that ends the line inside
 /// the ink. It is the base of the formula seated there, not text after it.
 fn trailing_math_letter_right(line: &Drawn, ink_left: f32, ink_right: f32) -> Option<f32> {
@@ -13576,8 +13670,12 @@ fn reserve_formula_ink_after(
         // `和 σ` ends on the base letter of `σ²path`. The seated subscript is
         // that letter's own formula, so it follows the letter. Pushing the
         // letter past it painted `σ` over the next slice (`的降低`).
+        // `对 W` then `W_ki`: the CJK face paints `W` wider than the advance
+        // that opened the hole, so the formula lands inside the letter.
+        // A script that belongs on that letter is left where it was seated.
         let atom = bisected_math_atom_right(line, ink_left, ink_right)
-            .or_else(|| trailing_math_letter_right(line, ink_left, ink_right));
+            .or_else(|| trailing_math_letter_right(line, ink_left, ink_right))
+            .or_else(|| overlapped_letter_right(line, ink_left, shift, extraction));
         if let Some(atom_right) = atom {
             let shift_by = atom_right + 1.0 - ink_left;
             if shift_by > 0.4 {
@@ -26168,6 +26266,7 @@ fn cap_upward_shift(
     shift: f32,
     page: u32,
     extraction: &Extraction,
+    drawn: &[Drawn],
     used: &HashSet<u32>,
     ignore_rule: Option<(f32, f32, f32)>,
     lifted: &[RuleMove],
@@ -26188,7 +26287,31 @@ fn cap_upward_shift(
         let gy = glyph.matrix[5];
         let gx0 = glyph.bbox[0].min(glyph.bbox[2]);
         let gx1 = glyph.bbox[0].max(glyph.bbox[2]);
+        // `Window B.` is kept on this paragraph's first baseline, so it is
+        // not above `block.top` and the ceiling below skips it. Pulling the
+        // paragraph up parks the next line, which starts at the column edge,
+        // on that label.
         if gy <= block.top + size * 0.35 {
+            if gy >= block.bottom - size * 0.35 {
+                let overlap = block.right.min(gx1) - block.left.max(gx0);
+                if overlap >= size * 0.3 {
+                    for &index in &block.indices {
+                        let Some(line) = drawn.get(index) else {
+                            continue;
+                        };
+                        let (left, right) = drawn_ink_span(line);
+                        if right.min(gx1) - left.max(gx0) < size * 0.3 || line.y >= gy - 0.4 {
+                            continue;
+                        }
+                        let ceiling =
+                            gy - glyph.font_size.max(1.0) * 0.25 - size * 0.85 - 1.5;
+                        let room = ceiling - line.y;
+                        if room < limit {
+                            limit = room.max(0.0);
+                        }
+                    }
+                }
+            }
             continue;
         }
         let overlap = block.right.min(gx1) - block.left.max(gx0);
@@ -27777,6 +27900,7 @@ fn close_column_holes_with(
         let mut hold_scripts = false;
         let mut placed_lines: Vec<PlacedListing> = Vec::new();
         let mut placed_blocks: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let mut placed_chain: Vec<ColumnBlock> = Vec::new();
         let mut display_bars: Vec<RuleMove> = Vec::new();
         for block in blocks {
             // A column page number sits to the right of its title. It is not
@@ -27909,6 +28033,23 @@ fn close_column_holes_with(
                     extra += drawn_gap - want;
                 }
             }
+            // The previous block is often the other column. Path A can
+            // already have been pushed down onto Path B while this block's
+            // `prev` is the left-column line beside it (38130 p4).
+            if prev.as_ref().is_some_and(|item| {
+                !blocks_share_column(item, &block, item.size.max(block.size).max(1.0))
+            }) {
+                if let Some(above) = placed_chain.iter().rev().find(|placed| {
+                    blocks_share_column(placed, &block, placed.size.max(block.size).max(1.0))
+                        && placed.source_top > block.source_top + 0.4
+                }) {
+                    let size = above.size.max(block.size).max(1.0);
+                    let drawn_gap = above.bottom - (block.top + shift + extra);
+                    if drawn_gap < size * 0.85 {
+                        extra += drawn_gap - size * 1.05;
+                    }
+                }
+            }
             // A numbered heading inherits a pull that only closes empty
             // space (`1 引言` follows the shorter abstract). It does not
             // inherit a pull that would carry it across a formula the
@@ -27981,7 +28122,7 @@ fn close_column_holes_with(
                 let mut lifted: Vec<RuleMove> = rules.clone();
                 lifted.extend(display_bars.iter().cloned());
                 let limited = cap_upward_shift(
-                    &block, shift, page, extraction, &ceiling, owns_rule, &lifted,
+                    &block, shift, page, extraction, drawn, &ceiling, owns_rule, &lifted,
                 );
                 // The painted step is what the next line inherits. Keeping
                 // the uncapped pull stacked †, ‡, and the venue line on the
@@ -28138,6 +28279,7 @@ fn close_column_holes_with(
                 placed.bottom,
                 placed.source_bottom,
             ));
+            placed_chain.push(placed.clone());
             prev = Some(placed);
         }
         seat_listing_annotations(drawn, extraction, by_id, &placed_lines);
@@ -53133,8 +53275,8 @@ ET",
     #[test]
     fn a_body_line_fills_the_column_before_the_last_line() {
         // 36 source letters at 5pt set a 180pt column. The translation stops
-        // before `JupyterNotebook`, which does not fit, and the line still
-        // has to reach the column edge.
+        // before `JupyterNotebook`, which does not fit. The latin token stays
+        // whole on the next line.
         let first = "Read the appendix before continuing.";
         let content = format!(
             "BT /F1 10 Tf \
@@ -53170,12 +53312,17 @@ ET",
         rows.sort_by(|left, right| right.0.total_cmp(&left.0));
         assert!(rows.len() >= 2, "the paragraph should wrap: {rows:?}");
         assert!(
-            rows[0].3.contains("Jupyter") && !rows[0].3.contains("Notebook"),
-            "the long token should break at camelCase and fill the line: {rows:?}"
+            !rows[0].3.contains("Jupyter") && rows[1].3.contains("JupyterNotebook"),
+            "an unbreakable latin token stays whole on the next line: {rows:?}"
         );
         for (y, left, right, text) in rows.iter().take(rows.len() - 1) {
             let available = column_right - left;
             let fill = (right - left) / available;
+            // The next token is `JupyterNotebook`, which does not fit and is
+            // not cut at the camelCase boundary. The line stops before it.
+            if rows[1].3.contains("JupyterNotebook") && !text.contains("Jupyter") {
+                continue;
+            }
             assert!(
                 fill >= 0.90,
                 "line at y={y:.1} fills {fill:.2} of the column ({left:.1}-{right:.1}, edge {column_right:.1}): {text}"

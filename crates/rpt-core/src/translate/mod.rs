@@ -920,6 +920,11 @@ pub fn replay_extraction(
                 seg.id
             )));
         };
+        let text = drop_formula_echo(
+            &text,
+            &seg.text,
+            &glyph_placeholder_texts(extraction, &seg.glyph_ids),
+        );
         if !seen.insert(seg.text.clone()) {
             cache_hits += 1;
         }
@@ -958,8 +963,10 @@ fn lookup_saved_glyphs(
             .iter()
             .filter(|id| current.contains(id))
             .count();
-        let smaller = item.glyph_ids.len().min(current.len());
-        if overlap * 10 < smaller * 9 {
+        // A split fragment shares most of its glyphs with the saved paragraph
+        // it came from. Taking that paragraph's whole translation paints the
+        // later sentences into the first fragment and the holes no longer seat.
+        if overlap * 10 < current.len() * 9 || overlap * 10 < item.glyph_ids.len() * 9 {
             continue;
         }
         match best {
@@ -974,16 +981,663 @@ fn lookup_saved_glyphs(
     if tied {
         return None;
     }
-    let item = best?.1;
     let flat = filled_source_text(seg, extraction)
         .unwrap_or_else(|| segment_flat_text(extraction, &seg.glyph_ids));
+    if let Some((_, item)) = best {
+        if let Some(adapted) =
+            rehole_translation(&item.source, &item.translated, &seg.text, &flat)
+        {
+            return Some(adapted);
+        }
+        if let Some(adapted) = resync_holes(&item.translated, &seg.text) {
+            return Some(adapted);
+        }
+        if let Some(adapted) = remap_holes_by_order(&item.translated, &seg.text) {
+            return Some(adapted);
+        }
+        // Hole counts moved (`⟦0⟧ ⟦1⟧ = 0` became one hole). The saved
+        // glyphs still name the old formulas, so put those back and cut
+        // the current holes out of the Chinese.
+        if let Some(adapted) =
+            rehole_from_glyph_formulas(item, &seg.text, &seg.glyph_ids, extraction)
+        {
+            return Some(drop_formula_echo(
+                &adapted,
+                &seg.text,
+                &glyph_placeholder_texts(extraction, &seg.glyph_ids),
+            ));
+        }
+    }
+    // The saved replay translated the paragraph in pieces. Join those pieces
+    // before falling back to a partial match.
+    let joined_flat = segment_flat_text(extraction, &seg.glyph_ids);
+    if let Some(adapted) = stitch_saved_glyphs(seg, extraction, saved, &joined_flat) {
+        return Some(adapted);
+    }
+    let item = best?.1;
     if let Some(adapted) = rehole_translation(&item.source, &item.translated, &seg.text, &flat) {
+        return Some(adapted);
+    }
+    if let Some(adapted) =
+        rehole_from_glyph_formulas(item, &seg.text, &seg.glyph_ids, extraction)
+    {
+        return Some(adapted);
+    }
+    if let Some(adapted) = remap_holes_by_order(&item.translated, &seg.text) {
         return Some(adapted);
     }
     // The saved source can drop a delimiter the glyphs still carry, so the
     // hole spans do not line up. Keep the Chinese and put the current gaps
     // back between the same markers.
     resync_holes(&item.translated, &seg.text)
+}
+
+/// The saved Chinese already has one hole per formula. A later hole pass
+/// can renumber those markers or swallow a star the saved source dropped.
+/// Keep the Chinese and put the current markers back in the same order.
+fn remap_holes_by_order(saved_translated: &str, current_source: &str) -> Option<String> {
+    let old = hole_markers(saved_translated);
+    let new = hole_markers(current_source);
+    if old.is_empty() || old.len() != new.len() {
+        return None;
+    }
+    if !saved_translated
+        .chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    {
+        return None;
+    }
+    let mut out = saved_translated.to_string();
+    for (from, to) in old.iter().zip(new.iter()) {
+        let at = out.find(from)?;
+        out.replace_range(at..at + from.len(), to);
+    }
+    Some(out)
+}
+
+/// Expand the saved holes with the formulas those glyphs still spell, then
+/// cut the current holes back out. `hole_runs` needs the saved source to
+/// match the flat glyph string, and a later hole pass can swallow `= 0`
+/// into the formula so that match fails.
+fn rehole_from_glyph_formulas(
+    saved: &TranslatedSegment,
+    current_source: &str,
+    current_ids: &[u32],
+    extraction: &Extraction,
+) -> Option<String> {
+    let old_markers = hole_markers(&saved.source);
+    let new_markers = hole_markers(current_source);
+    let old_formulas = glyph_placeholder_texts(extraction, &saved.glyph_ids);
+    let new_formulas = glyph_placeholder_texts(extraction, current_ids);
+    let saved_flat = segment_flat_text(extraction, &saved.glyph_ids);
+    let current_flat = segment_flat_text(extraction, current_ids);
+    let old_formulas = if old_markers.len() == old_formulas.len() {
+        old_formulas
+    } else if let Some(runs) = hole_runs(&saved.source, &saved_flat) {
+        runs.into_iter().map(|(_, formula)| formula).collect()
+    } else {
+        // The saved source dropped a star or a script the glyphs still
+        // carry, so the hole spans do not line up. The translation markers
+        // still follow the formulas in order.
+        let translated_markers = hole_markers(&saved.translated);
+        if translated_markers.len() == old_formulas.len() {
+            old_formulas
+        } else if translated_markers.len() == new_markers.len() {
+            return remap_holes_by_order(&saved.translated, current_source);
+        } else {
+            return None;
+        }
+    };
+    let new_formulas = if new_markers.len() == new_formulas.len() {
+        new_formulas
+    } else {
+        hole_runs(current_source, &current_flat)?
+            .into_iter()
+            .map(|(_, formula)| formula)
+            .collect()
+    };
+    if new_markers.len() != new_formulas.len() {
+        return None;
+    }
+    if saved.translated == saved.source {
+        return None;
+    }
+    let mut text = saved.translated.clone();
+    let translated_markers = hole_markers(&saved.translated);
+    if translated_markers.len() == old_formulas.len() {
+        for (marker, formula) in translated_markers.iter().zip(old_formulas.iter()) {
+            if text.contains(marker) {
+                text = text.replace(marker, formula);
+            }
+        }
+    } else if old_markers.len() == old_formulas.len() {
+        for (marker, formula) in old_markers.iter().zip(old_formulas.iter()) {
+            if text.contains(marker) {
+                text = text.replace(marker, formula);
+            }
+        }
+    } else {
+        // `⟦0⟧ ⟦1⟧` was one formula in the glyphs. Put that formula back
+        // where the saved markers sat, including the space between them.
+        let runs = hole_runs(&saved.source, &saved_flat)?;
+        for (markers, formula) in runs {
+            let grouped = hole_markers(&markers);
+            if grouped.is_empty() {
+                continue;
+            }
+            let Some(start) = text.find(&grouped[0]) else {
+                return None;
+            };
+            let last = grouped.last().unwrap();
+            let Some(end_at) = text[start..].find(last) else {
+                return None;
+            };
+            let end = start + end_at + last.len();
+            text.replace_range(start..end, &formula);
+        }
+    }
+    let mut order: Vec<usize> = (0..new_formulas.len()).collect();
+    order.sort_by_key(|&index| {
+        std::cmp::Reverse(
+            new_formulas[index]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .count(),
+        )
+    });
+    for index in order {
+        if let Some(next) = replace_formula_hole(&text, &new_formulas[index], &new_markers[index]) {
+            text = next;
+        } else {
+            return remap_holes_by_order(&saved.translated, current_source);
+        }
+    }
+    if current_source.contains('⟦') && !text.contains('⟦') {
+        return None;
+    }
+    if !text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)) {
+        return None;
+    }
+    Some(text)
+}
+
+/// A hole that failed to swallow its tail leaves the formula spelled twice:
+/// `⟦1⟧10−4)−1`. Drop a suffix of that hole's formula that was echoed after
+/// the marker.
+fn drop_formula_echo(translated: &str, source: &str, formulas: &[String]) -> String {
+    let markers = hole_markers(source);
+    let mut out = translated.to_string();
+    for (index, marker) in markers.iter().enumerate() {
+        let Some(at) = out.find(marker) else {
+            continue;
+        };
+        let after = at + marker.len();
+        let source_after = source
+            .split(marker)
+            .nth(1)
+            .unwrap_or("")
+            .chars()
+            .next()
+            .unwrap_or('\0');
+        let rest = &out[after..];
+        let mut echo_len = 0usize;
+        for ch in rest.chars() {
+            if ch.is_whitespace() || ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                break;
+            }
+            let formula_like = ch.is_ascii_digit()
+                || matches!(ch, '−' | '-' | ')' | '(' | '/' | '=' | '+' | '–');
+            if !formula_like {
+                break;
+            }
+            // The source literal after the hole stays. Anything else before
+            // it is the formula tail the hole failed to swallow.
+            if ch == source_after && echo_len > 0 {
+                break;
+            }
+            echo_len += ch.len_utf8();
+        }
+        if echo_len >= 2 {
+            out.replace_range(after..after + echo_len, "");
+        }
+        let _ = (index, formulas);
+    }
+    out
+}
+
+fn glyph_placeholder_texts(extraction: &Extraction, ids: &[u32]) -> Vec<String> {
+    let want: HashSet<u32> = ids.iter().copied().collect();
+    let glyphs: Vec<&crate::glyph::Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|glyph| want.contains(&glyph.id))
+        .collect();
+    crate::rewrite::placeholder_texts(&glyphs)
+}
+
+/// A later pass can join pieces that the saved replay translated apart
+/// (`O(T` + `−51/40` + `) uniformly`). Each piece still has its Chinese.
+/// Expand the old holes, join the pieces in reading order, and put the
+/// current holes back.
+fn stitch_saved_glyphs(
+    seg: &Segment,
+    extraction: &Extraction,
+    saved: &[TranslatedSegment],
+    _flat: &str,
+) -> Option<String> {
+    let current: HashSet<u32> = seg.glyph_ids.iter().copied().collect();
+    let mut parts: Vec<&TranslatedSegment> = saved
+        .iter()
+        .filter(|item| {
+            if item.glyph_ids.is_empty() {
+                return false;
+            }
+            let inside = item
+                .glyph_ids
+                .iter()
+                .filter(|id| current.contains(id))
+                .count();
+            inside * 10 >= item.glyph_ids.len() * 9 && inside > 0
+        })
+        .collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let mut covered: HashSet<u32> = HashSet::default();
+    for item in &parts {
+        for id in &item.glyph_ids {
+            if current.contains(id) {
+                covered.insert(*id);
+            }
+        }
+    }
+    if covered.len() * 10 < current.len() * 9 {
+        return None;
+    }
+    let anchor = |item: &TranslatedSegment| {
+        item.glyph_ids
+            .iter()
+            .filter_map(|id| extraction.glyphs.iter().find(|glyph| glyph.id == *id))
+            .min_by(|left, right| {
+                right
+                    .matrix[5]
+                    .total_cmp(&left.matrix[5])
+                    .then(left.matrix[4].total_cmp(&right.matrix[4]))
+            })
+            .map(|glyph| (glyph.page_index, glyph.matrix[5], glyph.matrix[4]))
+    };
+    parts.sort_by(|left, right| {
+        let (lp, ly, lx) = anchor(left).unwrap_or((0, 0.0, 0.0));
+        let (rp, ry, rx) = anchor(right).unwrap_or((0, 0.0, 0.0));
+        lp.cmp(&rp)
+            .then(ry.total_cmp(&ly))
+            .then(lx.total_cmp(&rx))
+    });
+    // A script saved as its own segment sits inside the host sentence. Its
+    // glyphs have to rejoin that host before the holes are expanded, or the
+    // exponent is appended after the whole paragraph.
+    let mut merged: Vec<(String, String, Vec<u32>, Vec<u32>)> = parts
+        .iter()
+        .map(|item| {
+            (
+                item.source.clone(),
+                item.translated.clone(),
+                item.glyph_ids.clone(),
+                item.glyph_ids.clone(),
+            )
+        })
+        .collect();
+    let mut index = 0usize;
+    while index < merged.len() {
+        let script = merged[index].2.iter().all(|id| {
+            extraction.glyphs.iter().any(|glyph| {
+                glyph.id == *id && glyph.font_size <= 8.0 && !glyph.unicode.trim().is_empty()
+            })
+        }) && merged[index].2.len() <= 8;
+        if !script {
+            index += 1;
+            continue;
+        }
+        let script_glyphs: Vec<&crate::glyph::Glyph> = extraction
+            .glyphs
+            .iter()
+            .filter(|glyph| merged[index].2.contains(&glyph.id))
+            .collect();
+        let Some(host) = merged.iter().enumerate().position(|(other, item)| {
+            other != index
+                && script_glyphs.iter().all(|mark| {
+                    item.2.iter().any(|id| {
+                        extraction.glyphs.iter().any(|base| {
+                            base.id == *id
+                                && base.page_index == mark.page_index
+                                && (base.matrix[5] - mark.matrix[5]).abs() <= 8.0
+                                && (base.matrix[4] - mark.matrix[4]).abs() <= 36.0
+                        })
+                    })
+                })
+        }) else {
+            index += 1;
+            continue;
+        };
+        let taken = merged.remove(index);
+        let host = if host > index { host - 1 } else { host };
+        merged[host].2.extend(taken.2);
+        if taken.0 != taken.1 || !taken.0.chars().all(|ch| ch.is_ascii() || "−–—/".contains(ch) || ch.is_ascii_digit())
+        {
+            // Keep a translated script only when it is not the formula text
+            // the host hole already names.
+        }
+        if host < index {
+            index = host;
+        }
+    }
+    let mut filled_source = String::new();
+    let mut filled_translated = String::new();
+    for (source, translated, ids, original) in &merged {
+        let merged_glyphs: Vec<&crate::glyph::Glyph> = extraction
+            .glyphs
+            .iter()
+            .filter(|glyph| ids.contains(&glyph.id))
+            .collect();
+        let markers = hole_markers(source).len();
+        let merged_formulas = crate::rewrite::placeholder_texts(&merged_glyphs);
+        let merged_count = merged_formulas.len();
+        let glyphs: Vec<&crate::glyph::Glyph> = extraction
+            .glyphs
+            .iter()
+            .filter(|glyph| original.contains(&glyph.id))
+            .collect();
+        let mut formulas = if merged_formulas.len() == markers {
+            merged_formulas
+        } else {
+            crate::rewrite::placeholder_texts(&glyphs)
+        };
+        if markers != formulas.len() {
+            if let Some(runs) = hole_runs(source, &segment_flat_text(extraction, original)) {
+                formulas = runs.into_iter().map(|(_, formula)| formula).collect();
+            }
+        }
+        let mut source_text = expand_with_formulas(source, &formulas);
+        let mut translated_text = expand_with_formulas(translated, &formulas);
+        let insert_scripts = merged_count != markers;
+        for id in ids {
+            if !insert_scripts || original.contains(id) {
+                continue;
+            }
+            let Some(script) = extraction.glyphs.iter().find(|glyph| glyph.id == *id) else {
+                continue;
+            };
+            let Some(base) = extraction.glyphs.iter().filter(|glyph| {
+                original.contains(&glyph.id)
+                    && glyph.page_index == script.page_index
+                    && (glyph.matrix[5] - script.matrix[5]).abs() <= 8.0
+                    && glyph.matrix[4] <= script.matrix[4] + 0.4
+            }).max_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4])) else {
+                continue;
+            };
+            let next = extraction
+                .glyphs
+                .iter()
+                .filter(|glyph| {
+                    ids.contains(&glyph.id)
+                        && glyph.id != script.id
+                        && glyph.page_index == script.page_index
+                        && (glyph.matrix[5] - base.matrix[5]).abs() <= 2.0
+                        && glyph.matrix[4] > script.matrix[4]
+                })
+                .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]))
+                .map(|glyph| glyph.unicode.clone())
+                .unwrap_or_default();
+            source_text =
+                insert_script_after_base(&source_text, &base.unicode, &script.unicode, &next);
+            translated_text =
+                insert_script_after_base(&translated_text, &base.unicode, &script.unicode, &next);
+        }
+        filled_source.push_str(&source_text);
+        filled_translated.push_str(&translated_text);
+    }
+    // The stitched source keeps the paragraph's reading order. The glyph
+    // flat can park a radical on the line above, and then the new holes
+    // cannot be found.
+    if let Some(adapted) =
+        rehole_translation(
+            &filled_source,
+            &filled_translated,
+            &seg.text,
+            &segment_flat_text(extraction, &seg.glyph_ids),
+        )
+    {
+        return Some(adapted);
+    }
+    // The joined English still spells the formulas the Chinese kept. Cut the
+    // current holes out of that Chinese even when the glyph order differs.
+    if let Some(runs) = hole_runs(&seg.text, &filled_source) {
+        let mut text = filled_translated.clone();
+        let mut ordered = runs;
+        ordered.sort_by_key(|(_, formula)| {
+            std::cmp::Reverse(formula.chars().filter(|ch| !ch.is_whitespace()).count())
+        });
+        let mut ok = true;
+        for (markers, formula) in ordered {
+            if let Some(next) = replace_formula_hole(&text, &formula, &markers) {
+                text = next;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && (!seg.text.contains('⟦') || text.contains('⟦')) {
+            return Some(text);
+        }
+    }
+    // The joined pieces kept their own holes. Expand those with the current
+    // glyphs and cut the paragraph's holes back out.
+    let current_markers = hole_markers(&seg.text);
+    let mut current_formulas = glyph_placeholder_texts(extraction, &seg.glyph_ids);
+    if current_markers.len() != current_formulas.len() {
+        let flat = segment_flat_text(extraction, &seg.glyph_ids);
+        current_formulas = hole_runs(&seg.text, &flat)?
+            .into_iter()
+            .map(|(_, formula)| formula)
+            .collect();
+    }
+    if current_markers.len() != current_formulas.len() {
+        // Grouped holes (`⟦0⟧⟦1⟧`) still name one formula. Replace each
+        // current formula found in the joined Chinese.
+        let flat = segment_flat_text(extraction, &seg.glyph_ids);
+        let runs = hole_runs(&seg.text, &flat)?;
+        let mut text = filled_translated.clone();
+        let mut ordered = runs;
+        ordered.sort_by_key(|(_, formula)| {
+            std::cmp::Reverse(formula.chars().filter(|ch| !ch.is_whitespace()).count())
+        });
+        for (markers, formula) in ordered {
+            text = replace_formula_hole(&text, &formula, &markers)?;
+        }
+        if seg.text.contains('⟦') && !text.contains('⟦') {
+            return None;
+        }
+        return Some(text);
+    }
+    let mut text = filled_translated.clone();
+    let mut order: Vec<usize> = (0..current_formulas.len()).collect();
+    order.sort_by_key(|&index| {
+        std::cmp::Reverse(
+            current_formulas[index]
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .count(),
+        )
+    });
+    for index in order {
+        text = replace_formula_hole(&text, &current_formulas[index], &current_markers[index])?;
+    }
+    if seg.text.contains('⟦') && !text.contains('⟦') {
+        return remap_holes_by_order(&filled_translated, &seg.text);
+    }
+    Some(text)
+}
+
+/// Seat a current hole on the formula the saved Chinese still spells.
+/// A later hole can swallow a radical the saved sentence left in front
+/// (`√` + `(Φ)′²`), and the saved source can drop a star the glyphs keep.
+fn replace_formula_hole(text: &str, formula: &str, marker: &str) -> Option<String> {
+    if let Some(next) = replace_compact(text, formula, marker) {
+        return Some(next);
+    }
+    replace_formula_loose(text, formula, marker)
+}
+
+fn formula_match_char(ch: char) -> Option<char> {
+    if ch.is_whitespace() || matches!(ch, '★' | '*' | '√' | '∛' | '∜') {
+        return None;
+    }
+    Some(match ch {
+        '。' => '.',
+        '，' => ',',
+        other => other,
+    })
+}
+
+/// Match a formula even when the saved Chinese dropped a star or a radical,
+/// or wrote the sentence stop as `。`.
+fn replace_formula_loose(text: &str, formula: &str, marker: &str) -> Option<String> {
+    let needle: Vec<char> = formula.chars().filter_map(formula_match_char).collect();
+    if needle.len() < 2 {
+        return None;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut compact = Vec::new();
+    let mut index_of = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if let Some(mapped) = formula_match_char(*ch) {
+            compact.push(mapped);
+            index_of.push(index);
+        }
+    }
+    let mut at = 0usize;
+    while at + needle.len() <= compact.len() {
+        if compact[at..at + needle.len()] == needle {
+            let mut start = index_of[at];
+            let end = index_of[at + needle.len() - 1] + 1;
+            // A radical the hole swallowed can sit just before the match
+            // or inside the matched span.
+            while start > 0 && matches!(chars[start - 1], '√' | '∛' | '∜' | '★' | '*') {
+                start -= 1;
+            }
+            let mut out: String = chars[..start].iter().collect();
+            out.push_str(marker);
+            out.extend(chars[end..].iter());
+            return Some(out);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Put the piece's formulas back where its holes were. The saved source can
+/// still spell the radicand after the hole (`⟦2⟧2 1.2716`) while the formula
+/// already contains that radicand, so the repeated tail is dropped.
+fn expand_with_formulas(text: &str, formulas: &[String]) -> String {
+    let markers = hole_markers(text);
+    if markers.is_empty() || markers.len() != formulas.len() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (marker, formula) in markers.iter().zip(formulas.iter()) {
+        let Some(at) = out.find(marker) else {
+            continue;
+        };
+        let after = at + marker.len();
+        let rest = out[after..].to_string();
+        let drop = repeated_formula_tail(formula, &rest);
+        out.replace_range(at..after + drop, formula);
+    }
+    out
+}
+
+fn repeated_formula_tail(formula: &str, rest: &str) -> usize {
+    let formula_compact: String = formula.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let mut drop = 0usize;
+    let mut token = String::new();
+    let mut token_end = 0usize;
+    let flush = |token: &str, end: usize, drop: &mut usize| -> bool {
+        if token.is_empty() {
+            return true;
+        }
+        if formula_compact.contains(token) {
+            *drop = end;
+            true
+        } else {
+            false
+        }
+    };
+    for (offset, ch) in rest.char_indices() {
+        if ch.is_whitespace() {
+            if !flush(&token, token_end, &mut drop) {
+                return drop;
+            }
+            token.clear();
+            if drop > 0 {
+                drop = offset + ch.len_utf8();
+            }
+            continue;
+        }
+        if !(ch.is_ascii_digit() || ch == '.') {
+            break;
+        }
+        token.push(ch);
+        token_end = offset + ch.len_utf8();
+    }
+    let _ = flush(&token, token_end, &mut drop);
+    drop
+}
+
+fn insert_script_after_base(text: &str, base: &str, script: &str, next: &str) -> String {
+    let base = base.trim();
+    let script = script.trim();
+    let next = next.trim();
+    if base.is_empty() || script.is_empty() || text.contains(&format!("{base}{script}")) {
+        return text.to_string();
+    }
+    let mut hits = Vec::new();
+    let mut from = 0usize;
+    while let Some(at) = text[from..].find(base) {
+        let start = from + at;
+        hits.push(start);
+        from = start + base.len();
+    }
+    let chosen = if hits.len() == 1 {
+        Some(hits[0])
+    } else if !next.is_empty() {
+        hits.into_iter().find(|start| {
+            text[start + base.len()..]
+                .trim_start()
+                .starts_with(next)
+        })
+    } else {
+        None
+    };
+    let Some(start) = chosen else {
+        return text.to_string();
+    };
+    let at = start + base.len();
+    let mut out = text.to_string();
+    out.insert_str(at, script);
+    out
+}
+
+fn hole_markers(text: &str) -> Vec<String> {
+    let mut markers = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('⟦') {
+        let Some(end) = rest[start..].find('⟧') else {
+            break;
+        };
+        markers.push(rest[start..start + end + '⟧'.len_utf8()].to_string());
+        rest = &rest[start + end + '⟧'.len_utf8()..];
+    }
+    markers
 }
 
 fn split_holes(text: &str) -> Option<(Vec<String>, Vec<String>)> {
@@ -1251,7 +1905,7 @@ fn rehole_translation(
         }
     }
     for (markers, formula) in new_runs {
-        text = replace_compact(&text, &formula, &markers)?;
+        text = replace_formula_hole(&text, &formula, &markers)?;
     }
     if current_source.contains('⟦') && !text.contains('⟦') {
         return None;
