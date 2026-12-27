@@ -4782,6 +4782,29 @@ fn short_row_label(line: &VisualLine<'_>, span_w: f32) -> bool {
     words.len() == 1 && letters > 0 && letters <= 6
 }
 
+/// A results row, or the numeric tail left after its label cells split off.
+/// Three or more numeric tokens, and at least half the tokens, are a table
+/// row rather than a sentence that ends the grid.
+fn numeric_table_row(text: &str) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return false;
+    }
+    let numeric = tokens
+        .iter()
+        .filter(|token| {
+            let token =
+                token.trim_matches(|ch: char| matches!(ch, '(' | ')' | '[' | ']' | ',' | '%'));
+            !token.is_empty()
+                && token
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-' | '−' | '/'))
+                && token.chars().any(|ch| ch.is_ascii_digit())
+        })
+        .count();
+    numeric >= 3 && numeric * 2 >= tokens.len()
+}
+
 /// The widest hole between ink on one baseline. A table column is wider than
 /// a word space.
 fn column_gap(line: &VisualLine<'_>) -> f32 {
@@ -5312,12 +5335,31 @@ fn ruled_line_is_prose(line: &VisualLine<'_>, lines: &[VisualLine<'_>], rule_wid
     // A body paragraph and a section heading do not.
     let size = line.size.max(1.0);
     let shared = lines.iter().any(|other| {
-        other.page == line.page
-            && (other.y - line.y).abs() <= size * 0.35
-            && (other.left - line.left).abs() > 1.0
-            && other.left >= line.right - 1.0
+        if other.page != line.page
+            || (other.y - line.y).abs() > size * 0.35
+            || (other.left - line.left).abs() <= 1.0
+        {
+            return false;
+        }
+        // A remarks cell sits to the right of its reference, and the
+        // reference sits to the left of the remarks. Either neighbor means
+        // this baseline is a table row, not a paragraph that ends the grid.
+        let gap = if other.left >= line.right - 1.0 {
+            other.left - line.right
+        } else if other.right <= line.left + 1.0 {
+            line.left - other.right
+        } else {
+            return false;
+        };
+        gap >= size * 1.2
     });
     if shared || column_gap(line) >= size * 1.55 {
+        return false;
+    }
+    // The label cells of a results row can split off, and the numeric tail
+    // `70.4 84.9 79.8 …` then looks like a full-measure sentence. Those
+    // numbers are the rest of the row, not a paragraph that ends the table.
+    if numeric_table_row(&line.text) {
         return false;
     }
     // `10 of 10, once` starts with a number, so the section test accepts it.
@@ -9333,6 +9375,142 @@ mod tests {
         assert!(
             ids.contains(&1) && ids.contains(&11),
             "real table cells were released: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_numeric_results_tail_does_not_end_the_ruled_table() {
+        assert!(numeric_table_row("73.2 76.5 79.0 70.9 65.5 52.1 83.1 84.7"));
+        assert!(!numeric_table_row(
+            "The kind of chat showed no difference in these trials together."
+        ));
+        let texts = [
+            (1, 60.0, 720.0, "system", 50.0),
+            (2, 200.0, 720.0, "net", 40.0),
+            (3, 320.0, 720.0, "mAP", 40.0),
+            (4, 60.0, 700.0, "baseline", 55.0),
+            (5, 140.0, 700.0, "VGG-16", 40.0),
+            (
+                6,
+                186.0,
+                700.0,
+                "73.2 76.5 79.0 70.9 65.5 52.1 83.1 84.7",
+                360.0,
+            ),
+            (7, 60.0, 680.0, "baseline", 55.0),
+            (8, 140.0, 680.0, "ResNet", 40.0),
+            (
+                9,
+                186.0,
+                680.0,
+                "76.4 79.8 80.7 76.2 68.3 55.9 85.1 85.3",
+                360.0,
+            ),
+            (10, 60.0, 660.0, "ensemble", 55.0),
+            (11, 140.0, 660.0, "both", 40.0),
+            (
+                12,
+                186.0,
+                660.0,
+                "85.6 90.0 89.6 87.8 80.8 76.1 89.9 89.9",
+                360.0,
+            ),
+        ];
+        let glyphs: Vec<Glyph> = texts
+            .iter()
+            .map(|(id, x, y, text, _)| glyph(*id, *x, *y, text, false))
+            .collect();
+        let lines: Vec<VisualLine<'_>> = glyphs
+            .iter()
+            .zip(texts.iter())
+            .map(|(g, (_, _, _, _, width))| VisualLine {
+                glyphs: vec![g],
+                text: g.unicode.clone(),
+                page: 0,
+                y: g.matrix[5],
+                left: g.matrix[4],
+                right: g.matrix[4] + width,
+                size: 8.0,
+                font: g.font_name.clone(),
+                toc: false,
+                sole_on_baseline: false,
+            })
+            .collect();
+        let rule = |y: f32| PaintedRegion {
+            page_index: 0,
+            bbox: [50.0, y, 550.0, y],
+            kind: "path".into(),
+        };
+        let regions = vec![rule(730.0), rule(712.0), rule(650.0)];
+        let added = worded_ruled_tables(&lines, &[], &regions);
+        let ids: Vec<_> = added.iter().map(|(id, _)| *id).collect();
+        assert!(
+            ids.contains(&4) && ids.contains(&6) && ids.contains(&12),
+            "numeric results row left the table: {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_remarks_cell_beside_its_reference_stays_in_the_ruled_table() {
+        let texts = [
+            (1, 60.0, 720.0, "Reference", 70.0),
+            (2, 220.0, 720.0, "Remarks", 60.0),
+            (3, 60.0, 700.0, "Ciompi et al. (2015)", 110.0),
+            (
+                4,
+                180.0,
+                700.0,
+                "Used a standard feature extractor and a pre-trained CNN to classify lesions.",
+                360.0,
+            ),
+            (5, 60.0, 680.0, "Li et al. (2016a)", 100.0),
+            (
+                6,
+                180.0,
+                680.0,
+                "Detects nodules with a 2D CNN that processes small patches around a nodule.",
+                360.0,
+            ),
+            (7, 60.0, 660.0, "Setio et al. (2016)", 100.0),
+            (
+                8,
+                180.0,
+                660.0,
+                "Detects nodules with end-to-end trained multi-stream CNNs in 2D patches.",
+                360.0,
+            ),
+        ];
+        let glyphs: Vec<Glyph> = texts
+            .iter()
+            .map(|(id, x, y, text, _)| glyph(*id, *x, *y, text, false))
+            .collect();
+        let lines: Vec<VisualLine<'_>> = glyphs
+            .iter()
+            .zip(texts.iter())
+            .map(|(g, (_, _, _, _, width))| VisualLine {
+                glyphs: vec![g],
+                text: g.unicode.clone(),
+                page: 0,
+                y: g.matrix[5],
+                left: g.matrix[4],
+                right: g.matrix[4] + width,
+                size: 8.0,
+                font: g.font_name.clone(),
+                toc: false,
+                sole_on_baseline: false,
+            })
+            .collect();
+        let rule = |y: f32| PaintedRegion {
+            page_index: 0,
+            bbox: [50.0, y, 550.0, y],
+            kind: "path".into(),
+        };
+        let regions = vec![rule(730.0), rule(712.0), rule(650.0)];
+        let added = worded_ruled_tables(&lines, &[], &regions);
+        let ids: Vec<_> = added.iter().map(|(id, _)| *id).collect();
+        assert!(
+            ids.contains(&3) && ids.contains(&4) && ids.contains(&5),
+            "reference or remarks cell left the table: {added:?}"
         );
     }
 

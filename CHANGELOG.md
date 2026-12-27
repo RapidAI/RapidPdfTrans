@@ -4,6 +4,7 @@
 
 - SDK packaging and the CI shared-library smoke find the cdylib in Cargo's current build output. Cargo no longer writes that library to `release/deps`.
 - A one-line table cell is not pushed by the column chain, so `US` and `DBN` stay on their row. A title-case line that opens a paragraph is translated as one line, a display wrap such as `Ktype of B` stays in the formula, and the clause after a kept formula stays on that baseline.
+- A numeric results row, and a remarks cell whose neighbor sits on its left, stay inside the ruled table, so the label columns are not rewritten across the rules. A numbered heading stays its own segment and is translated.
 - Newtx inline formulas keep their digits and relations in one hole, a body paragraph or section heading between two ruled tables stays prose, and a display line with a short roman label is not translated.
 - A text-face exponent such as `−51/40` stays in its sentence, and a shortened paragraph is not pulled up onto a kept run-in label on the next paragraph's first baseline.
 - A paragraph that was pushed down also pushes the next block in its column, text-face exponents on a short formula line stay in that sentence, and a saved translation is reholed from its glyphs when the hole count changes.

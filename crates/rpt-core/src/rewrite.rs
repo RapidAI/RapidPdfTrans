@@ -12576,7 +12576,7 @@ fn glyphs_are_display(glyphs: &[&Glyph]) -> bool {
     }
     content_names
         .iter()
-        .all(|word| display_operator_name(word) || (letters < 16 && word.len() <= 8))
+        .all(|word| display_operator_name(word) || (letters < 16 && word.len() <= 4))
 }
 
 /// `argmin` on its own line is the equation. `empty` and `those` are prose
@@ -21252,6 +21252,59 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
         } else if g_right <= left + 0.5 {
             prev_right = prev_right.max(g_right);
         }
+    }
+    // The other column's paragraph can share this baseline. Its nearest run
+    // is a full line, not the next cell. A table cell stays the neighbor
+    // even when that cell's text is wide, because the run starts at the
+    // nearest glyph and a body line is the wide one.
+    let nearest_run_width = |from_right: bool| {
+        let mut glyphs: Vec<&Glyph> = extraction
+            .glyphs
+            .iter()
+            .filter(|glyph| {
+                glyph.page_index == first.page_index
+                    && !own.contains(&glyph.id)
+                    && !glyph.invisible
+                    && glyph.unicode.chars().any(char::is_alphanumeric)
+                    && (glyph.matrix[5] - base).abs() <= size * 0.3
+                    && if from_right {
+                        glyph.bbox[0].min(glyph.bbox[2]) >= right - 0.5
+                    } else {
+                        glyph.bbox[0].max(glyph.bbox[2]) <= left + 0.5
+                    }
+            })
+            .collect();
+        glyphs.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+        if glyphs.is_empty() {
+            return 0.0;
+        }
+        let start = if from_right { 0 } else { glyphs.len() - 1 };
+        let mut run_left = glyphs[start].bbox[0].min(glyphs[start].bbox[2]);
+        let mut run_right = glyphs[start].bbox[0].max(glyphs[start].bbox[2]);
+        if from_right {
+            for glyph in glyphs.iter().skip(1) {
+                let g_left = glyph.bbox[0].min(glyph.bbox[2]);
+                if g_left - run_right > size * 1.2 {
+                    break;
+                }
+                run_right = run_right.max(glyph.bbox[0].max(glyph.bbox[2]));
+            }
+        } else {
+            for glyph in glyphs.iter().rev().skip(1) {
+                let g_right = glyph.bbox[0].max(glyph.bbox[2]);
+                if run_left - g_right > size * 1.2 {
+                    break;
+                }
+                run_left = run_left.min(glyph.bbox[0].min(glyph.bbox[2]));
+            }
+        }
+        run_right - run_left
+    };
+    if nearest_run_width(false) > size * 12.0 {
+        prev_right = f32::MIN;
+    }
+    if nearest_run_width(true) > size * 12.0 {
+        next_left = f32::MAX;
     }
     // Cells are apart by more than a word space. A word or symbol right
     // against the label is the same sentence, not the next cell.
