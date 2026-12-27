@@ -7,7 +7,7 @@ package rapidpdftrans
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../include
-#cgo LDFLAGS: -L${SRCDIR}/../../target/release -l:librapidpdftrans.a -lm -ldl -lpthread -lgcc_s
+#cgo LDFLAGS: ${SRCDIR}/../../target/release/librapidpdftrans.a -lm -ldl -lpthread -lgcc_s
 #include "rapidpdftrans.h"
 #include <stdlib.h>
 */
