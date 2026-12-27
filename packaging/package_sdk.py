@@ -116,13 +116,40 @@ def artifact_dir(target: str) -> Path:
     return ROOT / "target" / target / "release"
 
 
+def hashed_artifact_dirs(directory: Path) -> list[Path]:
+    """Directories that can hold the hashed cdylib.
+
+    Older Cargo wrote the extra `--crate-type cdylib` next to the other
+    artifacts in `release/deps`. Current Cargo leaves that library in
+    `release/build/rpt-ffi/<hash>/out` and does not create `deps`.
+    """
+    dirs: list[Path] = []
+    deps = directory / "deps"
+    if deps.is_dir():
+        dirs.append(deps)
+    build = directory / "build" / "rpt-ffi"
+    if build.is_dir():
+        dirs.extend(sorted(path for path in build.glob("*/out") if path.is_dir()))
+    return dirs
+
+
 def newest_hashed(directory: Path, pattern: str) -> Path:
     prefix, suffix = pattern.split("*", 1)
     hashed = re.compile("^" + re.escape(prefix) + r"[0-9a-f]{16}" + re.escape(suffix) + "$")
-    matched = [path for path in directory.glob(pattern) if hashed.fullmatch(path.name)]
+    searched = hashed_artifact_dirs(directory)
+    matched = [
+        path
+        for folder in searched
+        for path in folder.glob(pattern)
+        if hashed.fullmatch(path.name)
+    ]
     if not matched:
-        listing = sorted(path.name for path in directory.glob("*"))
-        sys.exit(f"no {pattern} in {directory}; directory has {listing}")
+        listing = sorted(
+            f"{folder.relative_to(directory)}/{path.name}"
+            for folder in searched
+            for path in folder.glob("*")
+        )
+        sys.exit(f"no {pattern} under {directory}; searched {searched}; files {listing}")
     return max(matched, key=lambda path: path.stat().st_mtime)
 
 
@@ -170,21 +197,21 @@ def rewrite_windows_implib(dll: Path, implib: Path, target: str) -> None:
 
 def promote_shared(target: str, directory: Path) -> None:
     """Cargo only copies crate-types listed in Cargo.toml. The cdylib is requested
-    with an extra rustc flag, so it stays under deps/ until we promote it."""
-    deps = directory / "deps"
+    with an extra rustc flag, so it stays in the hashed build output until we
+    promote it."""
     if "windows" in target:
-        dll = newest_hashed(deps, "rapidpdftrans-*.dll")
-        implib = newest_hashed(deps, "rapidpdftrans-*.dll.lib")
+        dll = newest_hashed(directory, "rapidpdftrans-*.dll")
+        implib = newest_hashed(directory, "rapidpdftrans-*.dll.lib")
         shutil.copy2(dll, directory / "rapidpdftrans.dll")
         out_implib = directory / "rapidpdftrans.dll.lib"
         shutil.copy2(implib, out_implib)
         rewrite_windows_implib(directory / "rapidpdftrans.dll", out_implib, target)
         return
     if "apple" in target:
-        shared = newest_hashed(deps, "librapidpdftrans-*.dylib")
+        shared = newest_hashed(directory, "librapidpdftrans-*.dylib")
         shutil.copy2(shared, directory / "librapidpdftrans.dylib")
         return
-    shared = newest_hashed(deps, "librapidpdftrans-*.so")
+    shared = newest_hashed(directory, "librapidpdftrans-*.so")
     shutil.copy2(shared, directory / "librapidpdftrans.so")
 
 

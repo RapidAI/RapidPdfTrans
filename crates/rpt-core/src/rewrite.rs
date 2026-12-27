@@ -183,7 +183,11 @@ fn keep_formula_scripts(report: &mut TranslateReport, extraction: &Extraction) {
     for glyph in &extraction.glyphs {
         if glyph.unicode.chars().any(char::is_alphabetic) {
             *faces
-                .entry((glyph.page_index, glyph.font_name.as_str(), (glyph.font_size.abs() * 10.0).round() as i32))
+                .entry((
+                    glyph.page_index,
+                    glyph.font_name.as_str(),
+                    (glyph.font_size.abs() * 10.0).round() as i32,
+                ))
                 .or_default() += 1;
         }
     }
@@ -214,13 +218,21 @@ fn keep_formula_scripts(report: &mut TranslateReport, extraction: &Extraction) {
         // here, and the length cap keeps a CMR7 footnote of a CMR10 paper.
         let tex_face = |name: &str| {
             display_math_face(name)
-                || name.split_once('+').map_or(name, |(_, rest)| rest).starts_with("CM")
+                || name
+                    .split_once('+')
+                    .map_or(name, |(_, rest)| rest)
+                    .starts_with("CM")
         };
         // `Mobj(p) [utcond` came back as `M_obj(p) [u_t^cond`: no Chinese,
         // only TeX markup, for glyphs in formula faces. Set as a line it
         // erased the display equation it was cut from (23658 p5 eq. 2).
         if !segment.translated.chars().any(is_han_char)
-            && glyphs.iter().filter(|glyph| tex_face(&glyph.font_name)).count() * 2 > glyphs.len()
+            && glyphs
+                .iter()
+                .filter(|glyph| tex_face(&glyph.font_name))
+                .count()
+                * 2
+                > glyphs.len()
         {
             segment.translated = segment.source.clone();
             continue;
@@ -228,7 +240,9 @@ fn keep_formula_scripts(report: &mut TranslateReport, extraction: &Extraction) {
         if segment.source.split_whitespace().count() <= 2
             && segment.source.chars().count() <= 24
             && glyphs.iter().all(|glyph| {
-                tex_face(&glyph.font_name) && glyph.font_size.abs() < size * 0.8 && glyph.font_name != face
+                tex_face(&glyph.font_name)
+                    && glyph.font_size.abs() < size * 0.8
+                    && glyph.font_name != face
             })
         {
             if std::env::var_os("RPT_FALLBACK_DEBUG").is_some() {
@@ -277,7 +291,10 @@ fn adopt_detached_scripts(report: &mut TranslateReport, extraction: &Extraction)
             .filter(|glyph| !glyph.unicode.trim().is_empty())
             .collect();
         // `S×D^T`: the transpose mark is a text-face `T`, one of four.
-        let tex = glyphs.iter().filter(|glyph| tex_face(&glyph.font_name)).count();
+        let tex = glyphs
+            .iter()
+            .filter(|glyph| tex_face(&glyph.font_name))
+            .count();
         if glyphs.is_empty() || glyphs.len() > 6 || tex * 4 < glyphs.len() * 3 {
             continue;
         }
@@ -293,8 +310,7 @@ fn adopt_detached_scripts(report: &mut TranslateReport, extraction: &Extraction)
         for (other_index, other) in report.segments.iter().enumerate() {
             // A paragraph that starts on the previous page still owns
             // this page's lines, so compare the glyphs' pages.
-            if other_index == index || other.translated == other.source
-            {
+            if other_index == index || other.translated == other.source {
                 continue;
             }
             let found = other.glyph_ids.iter().filter_map(glyph).any(|base| {
@@ -303,7 +319,9 @@ fn adopt_detached_scripts(report: &mut TranslateReport, extraction: &Extraction)
                 let dy = (first.matrix[5] - base.matrix[5]).abs();
                 base.page_index == first.page_index
                     && tex_face(&base.font_name)
-                    && glyphs.iter().all(|glyph| glyph.font_size.abs() <= size * 0.85)
+                    && glyphs
+                        .iter()
+                        .all(|glyph| glyph.font_size.abs() <= size * 0.85)
                     && first.matrix[4] >= right - size * 0.2
                     && first.matrix[4] <= right + size * 0.5
                     && dy >= size * 0.15
@@ -339,9 +357,11 @@ fn adopt_detached_scripts(report: &mut TranslateReport, extraction: &Extraction)
         // Every old hole must survive inside a new one, and the count must
         // either stay put or come to the number the translation names (the
         // script completes a formula the source had lost).
-        let kept = before
-            .iter()
-            .all(|old| after.iter().any(|new| old.iter().all(|id| new.contains(id))));
+        let kept = before.iter().all(|old| {
+            after
+                .iter()
+                .any(|new| old.iter().all(|id| new.contains(id)))
+        });
         let named = placeholder_count(&report.segments[to].translated);
         let same_holes = kept
             && (before.len() == after.len() || (before.len() != named && after.len() == named));
@@ -350,7 +370,10 @@ fn adopt_detached_scripts(report: &mut TranslateReport, extraction: &Extraction)
         }
         let ids = std::mem::take(&mut report.segments[from].glyph_ids);
         if std::env::var_os("RPT_FALLBACK_DEBUG").is_some() {
-            eprintln!("script adopted: {:?} into segment {}", report.segments[from].source, report.segments[to].id);
+            eprintln!(
+                "script adopted: {:?} into segment {}",
+                report.segments[from].source, report.segments[to].id
+            );
         }
         report.segments[to].glyph_ids.extend(ids);
         dropped.insert(from);
@@ -431,7 +454,9 @@ fn fallback_segments(report: &TranslateReport, colliding: &[Collision]) -> Vec<u
             if segment.translated == segment.source && segment.glyph_ids.len() >= 80 {
                 for near in [index.wrapping_sub(1), index + 1] {
                     if let Some(other) = report.segments.get(near) {
-                        if other.page_index == segment.page_index && other.translated != other.source {
+                        if other.page_index == segment.page_index
+                            && other.translated != other.source
+                        {
                             out.push(near);
                         }
                     }
@@ -454,7 +479,11 @@ fn fallback_segments(report: &TranslateReport, colliding: &[Collision]) -> Vec<u
             if other.page_index != segment.page_index || other.translated == other.source {
                 continue;
             }
-            let (first, second) = if near < index { (other, segment) } else { (segment, other) };
+            let (first, second) = if near < index {
+                (other, segment)
+            } else {
+                (segment, other)
+            };
             if sentence_runs_on(&first.source, &second.source) {
                 halves.push(near);
             }
@@ -1823,7 +1852,12 @@ fn rewrite_translation_once(
         &draw_ids,
         &placed_shifts,
     ));
-    colliding.extend(drawn_over_script_ink(&drawn, extraction, &draw_ids, &placed_shifts));
+    colliding.extend(drawn_over_script_ink(
+        &drawn,
+        extraction,
+        &draw_ids,
+        &placed_shifts,
+    ));
     colliding.extend(qa_failures(&drawn, &audit));
     // Every model check above reasons about where ink should be. The
     // painted page is the truth: extract it and test the drawn Chinese
@@ -2017,12 +2051,18 @@ fn drawn_over_script_ink(
         .iter()
         .filter(|glyph| {
             !unpainted_glyph(glyph)
-                && glyph.unicode.chars().any(|ch| !ch.is_whitespace() && !is_han_char(ch))
+                && glyph
+                    .unicode
+                    .chars()
+                    .any(|ch| !ch.is_whitespace() && !is_han_char(ch))
                 && (!erased.contains(&glyph.id) || moved.contains_key(&glyph.id))
         })
         .map(|glyph| {
             let (dx, dy, page) =
-                moved.get(&glyph.id).copied().unwrap_or((0.0, 0.0, glyph.page_index));
+                moved
+                    .get(&glyph.id)
+                    .copied()
+                    .unwrap_or((0.0, 0.0, glyph.page_index));
             (
                 glyph,
                 page,
@@ -2058,13 +2098,28 @@ fn drawn_over_script_ink(
                 {
                     continue;
                 }
-                if right.min(gx1) - left.max(gx0) > 1.0 && high.min(gy1) - low.max(gy0) > size * 0.25 {
+                if right.min(gx1) - left.max(gx0) > 1.0
+                    && high.min(gy1) - low.max(gy0) > size * 0.25
+                {
                     hits.push(glyph.id);
                 }
             }
         }
         if !hits.is_empty() && std::env::var_os("RPT_FALLBACK_DEBUG").is_some() {
-            eprintln!("over script p{} ({:.1},{:.1}) {:?} {:?}", line.page, line.x, line.y, line.text, hits.iter().filter_map(|id| extraction.glyphs.iter().find(|g| g.id == *id).map(|g| (g.unicode.clone(), g.font_size))).collect::<Vec<_>>());
+            eprintln!(
+                "over script p{} ({:.1},{:.1}) {:?} {:?}",
+                line.page,
+                line.x,
+                line.y,
+                line.text,
+                hits.iter()
+                    .filter_map(|id| extraction
+                        .glyphs
+                        .iter()
+                        .find(|g| g.id == *id)
+                        .map(|g| (g.unicode.clone(), g.font_size)))
+                    .collect::<Vec<_>>()
+            );
         }
         if !hits.is_empty() {
             out.push((line.glyph_ids.clone(), hits));
@@ -2105,7 +2160,10 @@ fn ink_box(glyph: &Glyph) -> [f32; 4] {
     let b = glyph.bbox;
     let (x0, x1) = (b[0].min(b[2]), b[0].max(b[2]));
     let (y0, y1) = (b[1].min(b[3]), b[1].max(b[3]));
-    if !extension_font(&glyph.font_name) || glyph.matrix[1].abs() > 0.01 || glyph.matrix[2].abs() > 0.01 {
+    if !extension_font(&glyph.font_name)
+        || glyph.matrix[1].abs() > 0.01
+        || glyph.matrix[2].abs() > 0.01
+    {
         return [x0, y0, x1, y1];
     }
     let size = glyph.font_size.abs().max(1.0);
@@ -2113,21 +2171,32 @@ fn ink_box(glyph: &Glyph) -> [f32; 4] {
     let code = glyph.char_code.first().copied().unwrap_or(0);
     // Delimiters, radicals and operators (`⌊` `(` `√` `∑` `∫`) reach at
     // least an em down; the extensible pieces at least 0.6 em.
-    let depth = if (0x30..=0x3F).contains(&code) || (0x40..=0x43).contains(&code) { 0.6 } else { 1.0 };
+    let depth = if (0x30..=0x3F).contains(&code) || (0x40..=0x43).contains(&code) {
+        0.6
+    } else {
+        1.0
+    };
     [x0, base - depth * size, x1, base + 0.05 * size]
 }
 
 fn extension_font(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     let face = upper.rsplit('+').next().unwrap_or(&upper);
-    face.starts_with("CMEX") || face.starts_with("TXEX") || face.starts_with("PXEX") || face.starts_with("EUEX")
+    face.starts_with("CMEX")
+        || face.starts_with("TXEX")
+        || face.starts_with("PXEX")
+        || face.starts_with("EUEX")
 }
 
 /// Formula ink painted on other formula ink one row away, where the source
 /// page had no such pair: a hole set into the wrong line (23658 p7 `C =`
 /// over its own fraction) or a translated script pushed under the next
 /// row (p5 `Δu`). Each side's nearest drawn line owns the hit.
-fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Extraction) -> Vec<Collision> {
+fn painted_formula_collisions(
+    drawn: &[Drawn],
+    painted: &Extraction,
+    source: &Extraction,
+) -> Vec<Collision> {
     fn formula_ink(glyphs: &[Glyph]) -> Vec<(&Glyph, [f32; 4])> {
         glyphs
             .iter()
@@ -2141,13 +2210,25 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
             })
             .map(|glyph| {
                 let b = glyph.bbox;
-                (glyph, [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])])
+                (
+                    glyph,
+                    [
+                        b[0].min(b[2]),
+                        b[1].min(b[3]),
+                        b[0].max(b[2]),
+                        b[1].max(b[3]),
+                    ],
+                )
             })
             .collect()
     }
     fn pairs<'a>(ink: &[(&'a Glyph, [f32; 4])]) -> Vec<(&'a Glyph, &'a Glyph)> {
         let mut sorted: Vec<&(&Glyph, [f32; 4])> = ink.iter().collect();
-        sorted.sort_by(|a, b| (a.0.page_index, a.1[0]).partial_cmp(&(b.0.page_index, b.1[0])).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(|a, b| {
+            (a.0.page_index, a.1[0])
+                .partial_cmp(&(b.0.page_index, b.1[0]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut out = Vec::new();
         for (index, (a, ab)) in sorted.iter().map(|v| (v.0, v.1)).enumerate() {
             for (b, bb) in sorted[index + 1..].iter().map(|v| (v.0, v.1)) {
@@ -2159,7 +2240,8 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
                 if w <= 0.0 || h <= 0.0 {
                     continue;
                 }
-                let small = ((ab[2] - ab[0]) * (ab[3] - ab[1])).min((bb[2] - bb[0]) * (bb[3] - bb[1]));
+                let small =
+                    ((ab[2] - ab[0]) * (ab[3] - ab[1])).min((bb[2] - bb[0]) * (bb[3] - bb[1]));
                 if small > 0.5
                     && w * h > 0.1 * small
                     && (a.matrix[5] - b.matrix[5]).abs() > 2.0
@@ -2173,16 +2255,27 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
     }
     let key = |a: &Glyph, b: &Glyph| {
         let (x, y) = (a.unicode.clone(), b.unicode.clone());
-        if x <= y { (a.page_index, x, y) } else { (a.page_index, y, x) }
+        if x <= y {
+            (a.page_index, x, y)
+        } else {
+            (a.page_index, y, x)
+        }
     };
     let source_ink = formula_ink(&source.glyphs);
-    let before: HashSet<(u32, String, String)> = pairs(&source_ink).into_iter().map(|(a, b)| key(a, b)).collect();
+    let before: HashSet<(u32, String, String)> = pairs(&source_ink)
+        .into_iter()
+        .map(|(a, b)| key(a, b))
+        .collect();
     let painted_ink = formula_ink(&painted.glyphs);
     let near = |glyph: &Glyph| -> Option<&Drawn> {
         let size = glyph.font_size.abs().max(1.0);
         drawn
             .iter()
-            .filter(|line| line.page == glyph.page_index && !line.glyph_ids.is_empty() && line.text.chars().any(is_han_char))
+            .filter(|line| {
+                line.page == glyph.page_index
+                    && !line.glyph_ids.is_empty()
+                    && line.text.chars().any(is_han_char)
+            })
             .filter(|line| {
                 let (left, right) = drawn_ink_span(line);
                 glyph.matrix[4] >= left - size && glyph.matrix[4] <= right + size
@@ -2201,7 +2294,10 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
             continue;
         };
         if std::env::var_os("RPT_FALLBACK_DEBUG").is_some() {
-            eprintln!("formula-on-formula p{} {:?}/{:?} at ({:.1},{:.1})", a.page_index, a.unicode, b.unicode, a.matrix[4], a.matrix[5]);
+            eprintln!(
+                "formula-on-formula p{} {:?}/{:?} at ({:.1},{:.1})",
+                a.page_index, a.unicode, b.unicode, a.matrix[4], a.matrix[5]
+            );
         }
         out.push((la.glyph_ids.clone(), lb.glyph_ids.clone()));
         // The row the hit sits on was cut into fragments around the formula
@@ -2213,7 +2309,10 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
             .iter()
             .filter(|glyph| {
                 glyph.page_index == a.page_index
-                    && [a, b].iter().any(|hit| (glyph.matrix[5] - hit.matrix[5]).abs() <= hit.font_size.abs().max(1.0) * 0.4)
+                    && [a, b].iter().any(|hit| {
+                        (glyph.matrix[5] - hit.matrix[5]).abs()
+                            <= hit.font_size.abs().max(1.0) * 0.4
+                    })
             })
             .map(|glyph| glyph.id)
             .collect();
@@ -2231,26 +2330,39 @@ fn painted_ink_collisions(
         .glyphs
         .iter()
         .filter(|glyph| !unpainted_glyph(glyph) && !glyph.unicode.trim().is_empty())
-        .map(|glyph| (glyph.id, (ink_box(glyph), glyph.matrix[5], glyph.font_size.abs())))
+        .map(|glyph| {
+            (
+                glyph.id,
+                (ink_box(glyph), glyph.matrix[5], glyph.font_size.abs()),
+            )
+        })
         .collect();
     // A box the replaced source line's main-baseline glyphs already crossed
     // as deep, on another baseline, is font padding (a CMEX `(` reaching
     // into the line above), not new ink. The line's own scripts and holes
     // never excuse a hit.
     let preexisting = |line: &Drawn, ob: [f32; 4], other_y: f32, depth: f32| {
-        let mut ys: Vec<f32> = line.glyph_ids.iter().filter_map(|id| source_box.get(id)).map(|v| v.1).collect();
+        let mut ys: Vec<f32> = line
+            .glyph_ids
+            .iter()
+            .filter_map(|id| source_box.get(id))
+            .map(|v| v.1)
+            .collect();
         if ys.is_empty() {
             return false;
         }
         ys.sort_by(f32::total_cmp);
         let main = ys[ys.len() / 2];
-        line.glyph_ids.iter().filter_map(|id| source_box.get(id)).any(|(sb, y, size)| {
-            let size = size.max(1.0);
-            (y - main).abs() <= size * 0.3
-                && (other_y - main).abs() > size * 0.3
-                && sb[2].min(ob[2]) - sb[0].max(ob[0]) > 0.0
-                && sb[3].min(ob[3]) - sb[1].max(ob[1]) >= depth * 0.8
-        })
+        line.glyph_ids
+            .iter()
+            .filter_map(|id| source_box.get(id))
+            .any(|(sb, y, size)| {
+                let size = size.max(1.0);
+                (y - main).abs() <= size * 0.3
+                    && (other_y - main).abs() > size * 0.3
+                    && sb[2].min(ob[2]) - sb[0].max(ob[0]) > 0.0
+                    && sb[3].min(ob[3]) - sb[1].max(ob[1]) >= depth * 0.8
+            })
     };
     let han = |text: &str| text.chars().any(is_han_char);
     let drawn_face = |glyph: &Glyph| glyph.font_name.contains("RPTCJK");
@@ -2271,9 +2383,13 @@ fn painted_ink_collisions(
     }
     let mut grid: HashMap<(u32, i32, i32), Vec<usize>> = HashMap::default();
     for (index, (glyph, b)) in boxes.iter().enumerate() {
-        grid.entry((glyph.page_index, (b[0] / 20.0).floor() as i32, (b[1] / 20.0).floor() as i32))
-            .or_default()
-            .push(index);
+        grid.entry((
+            glyph.page_index,
+            (b[0] / 20.0).floor() as i32,
+            (b[1] / 20.0).floor() as i32,
+        ))
+        .or_default()
+        .push(index);
     }
     let owner = |glyph: &Glyph| -> Option<&Drawn> {
         let (x, y) = (glyph.matrix[4], glyph.matrix[5]);
@@ -2303,9 +2419,8 @@ fn painted_ink_collisions(
         let width = x1 - x0;
         match glyph.unicode.trim() {
             "（" | "【" | "「" | "『" | "《" | "〈" | "“" | "‘" => x0 += width * 0.45,
-            "）" | "】" | "」" | "』" | "》" | "〉" | "，" | "。" | "、" | "；" | "：" | "！" | "？" | "”" | "’" => {
-                x1 -= width * 0.45
-            }
+            "）" | "】" | "」" | "』" | "》" | "〉" | "，" | "。" | "、" | "；" | "：" | "！"
+            | "？" | "”" | "’" => x1 -= width * 0.45,
             _ => {}
         }
         let mut found: Option<&Glyph> = None;
@@ -2350,7 +2465,10 @@ fn painted_ink_collisions(
                         let inset = (ob[2] - ob[0]) * 0.25;
                         let w = x1.min(ob[2] - inset) - x0.max(ob[0] + inset);
                         let h = y1.min(ob[3]) - y0.max(ob[1]);
-                        if w > 0.2 * size && h > 0.2 * size && (glyph.matrix[5] - other.matrix[5]).abs() > 0.5 {
+                        if w > 0.2 * size
+                            && h > 0.2 * size
+                            && (glyph.matrix[5] - other.matrix[5]).abs() > 0.5
+                        {
                             found = Some(other);
                             break 'scan;
                         }
@@ -2379,7 +2497,11 @@ fn painted_ink_collisions(
         };
         let theirs_line = owner(other).filter(|them| !std::ptr::eq(*them, line));
         if theirs_line.is_none() {
-            let ob = boxes.iter().find(|(g, _)| std::ptr::eq(*g, other)).map(|(_, b)| *b).unwrap();
+            let ob = boxes
+                .iter()
+                .find(|(g, _)| std::ptr::eq(*g, other))
+                .map(|(_, b)| *b)
+                .unwrap();
             let depth = y1.min(ob[3]) - y0.max(ob[1]);
             if preexisting(line, ob, other.matrix[5], depth) {
                 continue;
@@ -4146,10 +4268,7 @@ pub(crate) fn placeholder_texts(glyphs: &[&Glyph]) -> Vec<String> {
                 .filter_map(|id| by_id.get(id).map(|index| glyphs[*index]))
                 .collect();
             members.sort_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
-            members
-                .iter()
-                .map(|glyph| glyph.unicode.as_str())
-                .collect()
+            members.iter().map(|glyph| glyph.unicode.as_str()).collect()
         })
         .collect()
 }
@@ -5582,7 +5701,11 @@ fn newtx_interposed(
         if mid <= left || mid >= right {
             continue;
         }
-        if text == ":" || text.chars().all(|ch| "¯ˆ˜˙¨´`→⃗\u{0304}\u{0302}\u{20D7}".contains(ch)) {
+        if text == ":"
+            || text
+                .chars()
+                .all(|ch| "¯ˆ˜˙¨´`→⃗\u{0304}\u{0302}\u{20D7}".contains(ch))
+        {
             glue.push(index);
             continue;
         }
@@ -5593,13 +5716,14 @@ fn newtx_interposed(
             continue;
         }
         // `h_t = 1`: the subscript sits between the base and the equals.
-        if other.font_size <= body * 0.84
-            && text.chars().all(|ch| ch.is_ascii_alphanumeric())
-        {
+        if other.font_size <= body * 0.84 && text.chars().all(|ch| ch.is_ascii_alphanumeric()) {
             glue.push(index);
             continue;
         }
-        if text.chars().any(|ch| ch.is_alphanumeric() || matches!(ch, ',' | ';' | '.')) {
+        if text
+            .chars()
+            .any(|ch| ch.is_alphanumeric() || matches!(ch, ',' | ';' | '.'))
+        {
             return None;
         }
     }
@@ -6435,7 +6559,9 @@ fn reading_order_with_placeholders(glyphs: &[&Glyph], stacks: &[Vec<u32>], body:
                     .iter()
                     .copied()
                     .filter(|line| *line < mid - body * 0.15 && *line > mid - body)
-                    .fold(None, |best: Option<f32>, line| Some(best.map_or(line, |b| b.max(line))))
+                    .fold(None, |best: Option<f32>, line| {
+                        Some(best.map_or(line, |b| b.max(line)))
+                    })
             })
             .flatten();
         let y = hung.unwrap_or_else(|| {
@@ -6543,14 +6669,20 @@ fn reading_order_with_placeholders(glyphs: &[&Glyph], stacks: &[Vec<u32>], body:
     // prose line, and read by x it split its words: `th⌋e t⌊wo`. A math
     // glyph off this baseline that lands on a prose letter of the line goes
     // to the next line down.
-    let span = |glyph: &Glyph| (glyph.bbox[0].min(glyph.bbox[2]), glyph.bbox[0].max(glyph.bbox[2]));
+    let span = |glyph: &Glyph| {
+        (
+            glyph.bbox[0].min(glyph.bbox[2]),
+            glyph.bbox[0].max(glyph.bbox[2]),
+        )
+    };
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     for (index, line) in lines.iter().enumerate() {
         let letters: Vec<(f32, f32, f32)> = line
             .iter()
             .filter_map(|token| token.glyph)
             .filter(|glyph| {
-                glyph.unicode.chars().any(|ch| ch.is_alphabetic()) && !is_math_font(&glyph.font_name)
+                glyph.unicode.chars().any(|ch| ch.is_alphabetic())
+                    && !is_math_font(&glyph.font_name)
             })
             .map(|glyph| {
                 let (x0, x1) = span(glyph);
@@ -7018,7 +7150,10 @@ fn strip_detached_display_operator(text: &str, glyphs: &[&Glyph]) -> String {
 
 fn detached_display_operator(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
     let text = glyph.unicode.trim();
-    if !text.chars().any(|ch| matches!(ch, '∑' | '∏' | '∫' | '⋃' | '⋂')) {
+    if !text
+        .chars()
+        .any(|ch| matches!(ch, '∑' | '∏' | '∫' | '⋃' | '⋂'))
+    {
         return false;
     }
     let upper = glyph.font_name.to_ascii_uppercase();
@@ -7030,10 +7165,7 @@ fn detached_display_operator(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
         .iter()
         .filter(|other| {
             other.font_size >= body * 0.85
-                && other
-                    .unicode
-                    .chars()
-                    .any(|ch| ch.is_ascii_alphabetic())
+                && other.unicode.chars().any(|ch| ch.is_ascii_alphabetic())
                 && !display_math_face(&other.font_name)
         })
         .map(|other| other.matrix[5])
@@ -9977,7 +10109,7 @@ fn restore_flattened_powers(text: &str, glyphs: &[&Glyph]) -> String {
         .copied()
         .filter(|glyph| !glyph.invisible && !glyph.unicode.trim().is_empty())
         .collect();
-    ordered.sort_by(|left, right| left.id.cmp(&right.id));
+    ordered.sort_by_key(|left| left.id);
     let mut out = text.to_string();
     let mut index = 0usize;
     while index < ordered.len() {
@@ -10363,21 +10495,21 @@ fn clear_seated_formula_overlaps(
         // Only ink seated in a hole of the pushed text moves. A formula
         // with no hole of its own is cleared by its own push below.
         for &(from, extra, until) in &pushed {
-            for other in 0..shifts.len() {
-                if other == index || shifts[other].page != page {
+            for (other, shift) in shifts.iter_mut().enumerate() {
+                if other == index || shift.page != page {
                     continue;
                 }
-                let Some((left, _)) = seated_ink_span(&shifts[other], extraction) else {
+                let Some((left, _)) = seated_ink_span(shift, extraction) else {
                     continue;
                 };
                 // A prime above a subscript has no glyph on the baseline.
                 // The host line is what it was seated on.
                 let host_y = lines[line_index].y;
-                if (shifts[other].host_y - host_y).abs() <= body * 0.45
+                if (shift.host_y - host_y).abs() <= body * 0.45
                     && left >= from - 0.5
                     && left < until
                 {
-                    shifts[other].dx += extra;
+                    shift.dx += extra;
                 }
             }
         }
@@ -10396,8 +10528,10 @@ fn clear_formula_of_preceding_text(
     shifts: &mut [ListingShift],
     extraction: &Extraction,
 ) {
-    let spans: Vec<Option<(f32, f32)>> =
-        shifts.iter().map(|shift| seated_ink_span(shift, extraction)).collect();
+    let spans: Vec<Option<(f32, f32)>> = shifts
+        .iter()
+        .map(|shift| seated_ink_span(shift, extraction))
+        .collect();
     // The seated baseline of the largest member. `host_y` can be stale: a
     // later pass carried `𝑛 ≥` to the next line and left the host behind.
     let by_id = glyph_index(&extraction.glyphs);
@@ -10427,7 +10561,10 @@ fn clear_formula_of_preceding_text(
     for index in order {
         let same = groups.last().is_some_and(|group| {
             let last = *group.last().unwrap();
-            let right = group.iter().map(|g| spans[*g].unwrap().1).fold(f32::MIN, f32::max);
+            let right = group
+                .iter()
+                .map(|g| spans[*g].unwrap().1)
+                .fold(f32::MIN, f32::max);
             shifts[last].page == shifts[index].page
                 && (base[last] - base[index]).abs() < 0.6
                 && spans[index].unwrap().0 <= right + 1.2
@@ -10492,7 +10629,9 @@ fn clear_formula_of_preceding_text(
             if prev_page == page && (prev_y - host_y).abs() < 0.6 && prev_right > left + 0.3 {
                 need = Some(need.map_or(prev_right + 0.5, |n| n.max(prev_right + 0.5)));
                 if em == 0.0 {
-                    em = hosts.first().map_or(10.0, |slot| lines[*slot].size.max(1.0));
+                    em = hosts
+                        .first()
+                        .map_or(10.0, |slot| lines[*slot].size.max(1.0));
                 }
             }
         }
@@ -12375,10 +12514,12 @@ fn glyphs_are_display(glyphs: &[&Glyph]) -> bool {
     // `A × B` inside a sentence is not a display. A display has `=`, a norm,
     // a big operator, or an opening fence.
     let strong = glyphs.iter().any(|glyph| {
-        glyph
-            .unicode
-            .chars()
-            .any(|ch| matches!(ch, '=' | '∥' | '∑' | '∏' | '∫' | '{' | '⟨'))
+        glyph.unicode.chars().any(|ch| {
+            matches!(
+                ch,
+                '=' | '<' | '>' | '≤' | '≥' | '∥' | '∑' | '∏' | '∫' | '{' | '}' | '⟨'
+            )
+        })
     });
     if !strong {
         return false;
@@ -12433,9 +12574,9 @@ fn glyphs_are_display(glyphs: &[&Glyph]) -> bool {
     if function_words > 1 || content_words > 3 || (content_words > 1 && letters >= 16) {
         return false;
     }
-    content_names.iter().all(|word| {
-        display_operator_name(word) || (letters < 16 && word.len() <= 4)
-    })
+    content_names
+        .iter()
+        .all(|word| display_operator_name(word) || (letters < 16 && word.len() <= 8))
 }
 
 /// `argmin` on its own line is the equation. `empty` and `those` are prose
@@ -12500,8 +12641,24 @@ fn opens_with_joining_word(line: &[&Glyph], margin: f32, body: f32) -> bool {
     }
     matches!(
         word.as_str(),
-        "and" | "or" | "where" | "with" | "which" | "then" | "for" | "if" | "the" | "of"
-            | "to" | "in" | "is" | "are" | "so" | "since" | "while" | "when"
+        "and"
+            | "or"
+            | "where"
+            | "with"
+            | "which"
+            | "then"
+            | "for"
+            | "if"
+            | "the"
+            | "of"
+            | "to"
+            | "in"
+            | "is"
+            | "are"
+            | "so"
+            | "since"
+            | "while"
+            | "when"
     )
 }
 
@@ -12540,7 +12697,11 @@ fn display_equation_line_ids(glyphs: &[&Glyph]) -> HashSet<u32> {
     let margin = lines
         .iter()
         .filter(|line| line.len() >= 4)
-        .map(|line| line.iter().map(|glyph| glyph.matrix[4]).fold(f32::INFINITY, f32::min))
+        .map(|line| {
+            line.iter()
+                .map(|glyph| glyph.matrix[4])
+                .fold(f32::INFINITY, f32::min)
+        })
         .fold(f32::INFINITY, f32::min);
     let mut ids = HashSet::default();
     for line in &lines {
@@ -13796,7 +13957,14 @@ fn extend_ink_across_tail_except(
     extraction: &Extraction,
     prose: &HashSet<u32>,
 ) -> (f32, f32) {
-    extend_ink_across_unmoved_tail(ink_left, ink_right, shift, extraction, prose, &HashSet::default())
+    extend_ink_across_unmoved_tail(
+        ink_left,
+        ink_right,
+        shift,
+        extraction,
+        prose,
+        &HashSet::default(),
+    )
 }
 
 /// `moved` glyphs are blanked or were seated by another formula's shift. Their source x is
@@ -14573,7 +14741,9 @@ fn place_segments(
                                     .copied()
                                     .filter(|id| !shift.ids.contains(id))
                                     .collect();
-                                reserve_formula_ink_after(&mut lines, &mut shift, extraction, &moved);
+                                reserve_formula_ink_after(
+                                    &mut lines, &mut shift, extraction, &moved,
+                                );
                                 if let Some((_, right)) = seated_ink_span(&shift, extraction) {
                                     seated_right.push((shift.page, shift.host_y, right));
                                 }
@@ -20142,7 +20312,10 @@ fn layout_segment(
     let stray_row = ink.windows(2).any(|pair| {
         pair[0].y - pair[1].y < size * 0.6
             && pair[1].glyphs.len() < pair[0].glyphs.len()
-            && pair[1].glyphs.iter().all(|glyph| !is_math_font(&glyph.font_name))
+            && pair[1]
+                .glyphs
+                .iter()
+                .all(|glyph| !is_math_font(&glyph.font_name))
     });
     if stray_row && ys.windows(2).any(|pair| pair[0] - pair[1] < size * 0.6) {
         let mut spaced: Vec<(f32, usize)> = Vec::new();
@@ -21061,8 +21234,6 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
     let own: HashSet<u32> = glyphs.iter().map(|glyph| glyph.id).collect();
     let mut prev_right = f32::MIN;
     let mut next_left = f32::MAX;
-    let mut prev_ids = Vec::new();
-    let mut next_ids = Vec::new();
     for glyph in &extraction.glyphs {
         if glyph.page_index != first.page_index
             || own.contains(&glyph.id)
@@ -21078,33 +21249,9 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
         let g_right = glyph.bbox[0].max(glyph.bbox[2]);
         if g_left >= right - 0.5 {
             next_left = next_left.min(g_left);
-            next_ids.push(glyph);
         } else if g_right <= left + 0.5 {
             prev_right = prev_right.max(g_right);
-            prev_ids.push(glyph);
         }
-    }
-    // The other column's body line can share this baseline. A run that
-    // fills a column is that paragraph, not the next cell of a table.
-    let run_width = |ids: &[&Glyph]| {
-        if ids.is_empty() {
-            return 0.0;
-        }
-        let left = ids
-            .iter()
-            .map(|glyph| glyph.bbox[0].min(glyph.bbox[2]))
-            .fold(f32::MAX, f32::min);
-        let right = ids
-            .iter()
-            .map(|glyph| glyph.bbox[0].max(glyph.bbox[2]))
-            .fold(f32::MIN, f32::max);
-        right - left
-    };
-    if run_width(&prev_ids) > size * 12.0 {
-        prev_right = f32::MIN;
-    }
-    if run_width(&next_ids) > size * 12.0 {
-        next_left = f32::MAX;
     }
     // Cells are apart by more than a word space. A word or symbol right
     // against the label is the same sentence, not the next cell.
@@ -22387,6 +22534,8 @@ fn slide_run_in_bodies(
     }
 }
 
+type BoldRunIn = (Vec<u32>, Vec<Drawn>, f32, f32, Option<f32>);
+
 fn compose_bold_run_in(
     head_key: &[u32],
     groups: &HashMap<Vec<u32>, Vec<usize>>,
@@ -22394,7 +22543,7 @@ fn compose_bold_run_in(
     extraction: &Extraction,
     by_id: &HashMap<u32, usize>,
     embedded: &[(String, SubsetFont)],
-) -> Option<(Vec<u32>, Vec<Drawn>, f32, f32, Option<f32>)> {
+) -> Option<BoldRunIn> {
     let head_glyphs = ids_glyphs(head_key, extraction, by_id);
     if !bold_run_in_glyphs(&head_glyphs) {
         return None;
@@ -26099,7 +26248,8 @@ fn carry_formula_with_line(
             }
             if !listed
                 && seat_x.is_finite()
-                && (seat_x < line.x - line.size * 1.5 || seat_x > line_ink_right(line) + line.size * 1.5)
+                && (seat_x < line.x - line.size * 1.5
+                    || seat_x > line_ink_right(line) + line.size * 1.5)
             {
                 continue;
             }
@@ -26168,12 +26318,27 @@ fn clause_sits_on_kept_formula(
     page: u32,
 ) -> bool {
     let size = block.size.max(1.0);
-    if block.right - block.left > size * 8.0 {
-        return false;
-    }
     let mut used = HashSet::default();
     for index in &block.indices {
         used.extend(drawn[*index].glyph_ids.iter().copied());
+    }
+    let formula_left = extraction.glyphs.iter().any(|glyph| {
+        glyph.page_index == page
+            && !used.contains(&glyph.id)
+            && !glyph.invisible
+            && (is_math_font(&glyph.font_name) || display_math_face(&glyph.font_name))
+            && (glyph.matrix[5] - block.source_top).abs() <= size * 0.35
+            && glyph.matrix[4] < block.left
+            && block.left - glyph.bbox[0].max(glyph.bbox[2]) <= size * 8.0
+    });
+    // `Ψ ≥ 0.0008e^{7.2}` stays on the baseline. The clause after it
+    // (`> 1.0008, a contradiction`) is wider than a short tail, and pulling
+    // that clause up left the formula alone on the next line.
+    if formula_left {
+        return true;
+    }
+    if block.right - block.left > size * 8.0 {
+        return false;
     }
     let math = extraction
         .glyphs
@@ -26303,8 +26468,7 @@ fn cap_upward_shift(
                         if right.min(gx1) - left.max(gx0) < size * 0.3 || line.y >= gy - 0.4 {
                             continue;
                         }
-                        let ceiling =
-                            gy - glyph.font_size.max(1.0) * 0.25 - size * 0.85 - 1.5;
+                        let ceiling = gy - glyph.font_size.max(1.0) * 0.25 - size * 0.85 - 1.5;
                         let room = ceiling - line.y;
                         if room < limit {
                             limit = room.max(0.0);
@@ -28036,9 +28200,22 @@ fn close_column_holes_with(
             // The previous block is often the other column. Path A can
             // already have been pushed down onto Path B while this block's
             // `prev` is the left-column line beside it (38130 p4).
-            if prev.as_ref().is_some_and(|item| {
-                !blocks_share_column(item, &block, item.size.max(block.size).max(1.0))
-            }) {
+            // A one-line table cell shares its baseline with the next cell.
+            // Inheriting that push stacked `DBN` as `D` over `BN`.
+            let row_size = block.size.max(1.0);
+            let table_row = block.indices.len() <= 1
+                && block.right - block.left < row_size * 12.0
+                && drawn.iter().any(|line| {
+                    line.page == page
+                        && (line.y - block.source_top).abs() <= row_size * 0.35
+                        && (line.x + line.widths.iter().sum::<f32>() < block.left - row_size
+                            || line.x > block.right + row_size)
+                });
+            if !table_row
+                && prev.as_ref().is_some_and(|item| {
+                    !blocks_share_column(item, &block, item.size.max(block.size).max(1.0))
+                })
+            {
                 if let Some(above) = placed_chain.iter().rev().find(|placed| {
                     blocks_share_column(placed, &block, placed.size.max(block.size).max(1.0))
                         && placed.source_top > block.source_top + 0.4
@@ -29095,14 +29272,22 @@ fn quotes_hanging_beside(
 
 fn equation_number_text(text: &str) -> bool {
     let text = text.trim();
-    let Some(inner) = text.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')) else {
+    let Some(inner) = text
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
         return false;
     };
     let inner = inner.trim();
     !inner.is_empty()
         && inner.len() <= 6
-        && inner.chars().next().is_some_and(|ch| ch.is_ascii_digit() || ch.is_ascii_uppercase())
-        && inner.chars().all(|ch| ch.is_ascii_alphanumeric() || ".-".contains(ch))
+        && inner
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit() || ch.is_ascii_uppercase())
+        && inner
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ".-".contains(ch))
         && inner.chars().any(|ch| ch.is_ascii_digit())
 }
 
@@ -33987,7 +34172,9 @@ fn is_script_baseline(group: &[&Glyph]) -> bool {
     // `𝑇#` and `𝔻∗` in newtx: the raised `#` and `∗` are scripts too. As a
     // baseline of their own they took the first Chinese line 3pt above the
     // words, and every hole after it slid one slot.
-    let math = group.iter().any(|glyph| display_math_face(&glyph.font_name));
+    let math = group
+        .iter()
+        .any(|glyph| display_math_face(&glyph.font_name));
     let no_word = group.iter().all(|glyph| {
         display_math_face(&glyph.font_name)
             || !glyph.unicode.chars().any(|ch| ch.is_ascii_alphabetic())
@@ -35201,7 +35388,10 @@ fn formula_words_only(
 }
 
 fn joined_by_seated_exponent(segment_glyphs: &[&Glyph], extraction: &Extraction) -> bool {
-    let pages: HashSet<u32> = segment_glyphs.iter().map(|glyph| glyph.page_index).collect();
+    let pages: HashSet<u32> = segment_glyphs
+        .iter()
+        .map(|glyph| glyph.page_index)
+        .collect();
     let page_glyphs: Vec<Glyph> = extraction
         .glyphs
         .iter()
@@ -35209,7 +35399,9 @@ fn joined_by_seated_exponent(segment_glyphs: &[&Glyph], extraction: &Extraction)
         .cloned()
         .collect();
     let seated = crate::segment::hole_script_baselines(&page_glyphs);
-    segment_glyphs.iter().any(|glyph| seated.contains_key(&glyph.id))
+    segment_glyphs
+        .iter()
+        .any(|glyph| seated.contains_key(&glyph.id))
 }
 
 /// The longest run of placeholders with nothing between them.
@@ -36260,7 +36452,10 @@ mod tests {
         };
         // The kept paragraph against unowned ink: its translated
         // neighbours fall back, since their hole moved it.
-        assert_eq!(fallback_segments(&report, &[(vec![100, 101], vec![999])]), vec![0, 2]);
+        assert_eq!(
+            fallback_segments(&report, &[(vec![100, 101], vec![999])]),
+            vec![0, 2]
+        );
         // A short kept label is not a moved paragraph.
         assert!(fallback_segments(&report, &[(vec![400, 401], vec![999])]).is_empty());
     }
@@ -36276,9 +36471,24 @@ mod tests {
         let mut glyphs: Vec<Glyph> = (0..40)
             .map(|id| ink_glyph(id, 100.0 + id as f32 * 5.0, 400.0, 10.0, "a"))
             .collect();
-        glyphs.extend((40..50).map(|id| face(ink_glyph(id, 100.0 + id as f32 * 3.0, 193.0, 7.0, "c"), "YLNPLB+CMR7")));
-        glyphs.extend((50..60).map(|id| face(ink_glyph(id, 100.0 + id as f32 * 3.0, 300.0, 7.0, "c"), "Times-Roman")));
-        glyphs.extend((60..66).map(|id| face(ink_glyph(id, 100.0 + id as f32 * 5.0, 209.0, 10.0, "M"), "CMMIB10")));
+        glyphs.extend((40..50).map(|id| {
+            face(
+                ink_glyph(id, 100.0 + id as f32 * 3.0, 193.0, 7.0, "c"),
+                "YLNPLB+CMR7",
+            )
+        }));
+        glyphs.extend((50..60).map(|id| {
+            face(
+                ink_glyph(id, 100.0 + id as f32 * 3.0, 300.0, 7.0, "c"),
+                "Times-Roman",
+            )
+        }));
+        glyphs.extend((60..66).map(|id| {
+            face(
+                ink_glyph(id, 100.0 + id as f32 * 5.0, 209.0, 10.0, "M"),
+                "CMMIB10",
+            )
+        }));
         let extraction = page_extraction(glyphs);
         let segment = |id: u32, ids: Vec<u32>, source: &str, translated: &str| TranslatedSegment {
             id,
@@ -36292,15 +36502,27 @@ mod tests {
                 segment(0, (0..40).collect(), "body text", "正文"),
                 segment(1, (40..50).collect(), "cond,clean", "条件,干净"),
                 segment(2, (50..60).collect(), "note text", "注释"),
-                segment(3, (60..66).collect(), "Mobj(p) [utcond", "M_obj(p) [u_t^cond"),
+                segment(
+                    3,
+                    (60..66).collect(),
+                    "Mobj(p) [utcond",
+                    "M_obj(p) [u_t^cond",
+                ),
             ],
             calls: 0,
             cache_hits: 0,
         };
         keep_formula_scripts(&mut report, &extraction);
-        let translated: Vec<&str> = report.segments.iter().map(|segment| segment.translated.as_str()).collect();
+        let translated: Vec<&str> = report
+            .segments
+            .iter()
+            .map(|segment| segment.translated.as_str())
+            .collect();
         // Body prose and a small note in the body face are still translated.
-        assert_eq!(translated, vec!["正文", "cond,clean", "注释", "Mobj(p) [utcond"]);
+        assert_eq!(
+            translated,
+            vec!["正文", "cond,clean", "注释", "Mobj(p) [utcond"]
+        );
     }
 
     #[test]
@@ -36312,13 +36534,24 @@ mod tests {
             glyph
         };
         let mut glyphs: Vec<Glyph> = (0..20)
-            .map(|id| face(ink_glyph(id, 100.0 + id as f32 * 5.0, 400.0, 10.0, "a"), "Times-Roman"))
+            .map(|id| {
+                face(
+                    ink_glyph(id, 100.0 + id as f32 * 5.0, 400.0, 10.0, "a"),
+                    "Times-Roman",
+                )
+            })
             .collect();
         let base = face(ink_glyph(20, 300.0, 400.0, 10.0, "A"), "CLYXQM+CMMIB10");
         let right = base.bbox[0].max(base.bbox[2]);
         glyphs.push(base);
-        glyphs.push(face(ink_glyph(21, right + 0.5, 403.7, 7.0, "C"), "YLNPLB+CMR7"));
-        glyphs.push(face(ink_glyph(22, right + 6.0, 403.7, 7.0, "A"), "YLNPLB+CMR7"));
+        glyphs.push(face(
+            ink_glyph(21, right + 0.5, 403.7, 7.0, "C"),
+            "YLNPLB+CMR7",
+        ));
+        glyphs.push(face(
+            ink_glyph(22, right + 6.0, 403.7, 7.0, "A"),
+            "YLNPLB+CMR7",
+        ));
         glyphs.push(face(ink_glyph(23, 500.0, 300.0, 7.0, "x"), "YLNPLB+CMR7"));
         let extraction = page_extraction(glyphs);
         let segment = |id: u32, ids: Vec<u32>, source: &str, translated: &str| TranslatedSegment {
@@ -36340,7 +36573,10 @@ mod tests {
         adopt_detached_scripts(&mut report, &extraction);
         let ids: Vec<u32> = report.segments.iter().map(|segment| segment.id).collect();
         assert_eq!(ids, vec![0, 2], "the script segment was not adopted");
-        assert!(report.segments[0].glyph_ids.contains(&21) && report.segments[0].glyph_ids.contains(&22));
+        assert!(
+            report.segments[0].glyph_ids.contains(&21)
+                && report.segments[0].glyph_ids.contains(&22)
+        );
     }
 
     #[test]
@@ -36352,13 +36588,24 @@ mod tests {
             glyph
         };
         let mut glyphs: Vec<Glyph> = (0..20)
-            .map(|id| face(ink_glyph(id, 100.0 + id as f32 * 5.0, 400.0, 10.0, "a"), "Times-Roman"))
+            .map(|id| {
+                face(
+                    ink_glyph(id, 100.0 + id as f32 * 5.0, 400.0, 10.0, "a"),
+                    "Times-Roman",
+                )
+            })
             .collect();
         let base = face(ink_glyph(20, 300.0, 400.0, 10.0, "A"), "CLYXQM+CMMIB10");
         let right = base.bbox[0].max(base.bbox[2]);
         glyphs.push(base);
-        glyphs.push(face(ink_glyph(21, right + 0.5, 403.7, 7.0, "C"), "YLNPLB+CMR7"));
-        glyphs.push(face(ink_glyph(22, right + 6.0, 403.7, 7.0, "A"), "YLNPLB+CMR7"));
+        glyphs.push(face(
+            ink_glyph(21, right + 0.5, 403.7, 7.0, "C"),
+            "YLNPLB+CMR7",
+        ));
+        glyphs.push(face(
+            ink_glyph(22, right + 6.0, 403.7, 7.0, "A"),
+            "YLNPLB+CMR7",
+        ));
         glyphs.push(face(ink_glyph(23, 500.0, 300.0, 7.0, "x"), "YLNPLB+CMR7"));
         let extraction = page_extraction(glyphs);
         let segment = |id: u32, ids: Vec<u32>, source: &str, translated: &str| TranslatedSegment {
@@ -36396,13 +36643,19 @@ mod tests {
         let source = page_extraction(source);
         // The painted page: the translated superscript dropped onto the `u`
         // of its own row.
-        let painted = page_extraction(vec![ink_glyph(10, 228.0, 188.7, 10.0, "u"), ink_glyph(11, 228.5, 185.5, 7.0, "c")]);
+        let painted = page_extraction(vec![
+            ink_glyph(10, 228.0, 188.7, 10.0, "u"),
+            ink_glyph(11, 228.5, 185.5, 7.0, "c"),
+        ]);
         let drawn = vec![
             fallback_line(0, 210.0, 188.7, "其中", vec![1]),
             fallback_line(0, 300.0, 188.7, "是差", vec![3]),
         ];
         let hits = painted_formula_collisions(&drawn, &painted, &source);
-        let fallen: HashSet<u32> = hits.iter().flat_map(|(a, b)| a.iter().chain(b.iter()).copied()).collect();
+        let fallen: HashSet<u32> = hits
+            .iter()
+            .flat_map(|(a, b)| a.iter().chain(b.iter()).copied())
+            .collect();
         assert!([1, 2, 3].iter().all(|id| fallen.contains(id)), "{hits:?}");
         // The row below is not part of the hit.
         assert!(!fallen.contains(&5), "{hits:?}");
@@ -36411,7 +36664,10 @@ mod tests {
     #[test]
     fn a_split_display_formula_falls_back_the_lines_it_rose_into() {
         // 23658 p5: half of eq. (2) rose 55pt toward the shorter paragraph.
-        let notes = vec![(Some(0), "display formula split across 55.7pt at (184.0, 207.1)".to_string())];
+        let notes = vec![(
+            Some(0),
+            "display formula split across 55.7pt at (184.0, 207.1)".to_string(),
+        )];
         let drawn = vec![
             fallback_line(0, 108.0, 280.4, "修补度量定义为：", vec![1]),
             fallback_line(0, 108.0, 400.0, "更早的一段话", vec![2]),
@@ -36432,9 +36688,18 @@ mod tests {
 
     #[test]
     fn a_sentence_cut_at_a_formula_row_runs_on() {
-        assert!(sentence_runs_on("⟦0⟧⟦1⟧where ⟦2⟧ are 2D vectors; see", "Appendix F for details). Consequently, the dot"));
-        assert!(!sentence_runs_on("We train the model for ten epochs.", "Appendix F for details)."));
-        assert!(!sentence_runs_on("Related work", "(see above) for details)."));
+        assert!(sentence_runs_on(
+            "⟦0⟧⟦1⟧where ⟦2⟧ are 2D vectors; see",
+            "Appendix F for details). Consequently, the dot"
+        ));
+        assert!(!sentence_runs_on(
+            "We train the model for ten epochs.",
+            "Appendix F for details)."
+        ));
+        assert!(!sentence_runs_on(
+            "Related work",
+            "(see above) for details)."
+        ));
     }
 
     #[test]
@@ -36752,7 +37017,13 @@ mod tests {
         };
         // `The classical choice h_t = 1 achieves`
         for (i, ch) in "The classical choice ".chars().enumerate() {
-            push(40.0 + i as f32 * 5.0, 200.0, 10.0, &ch.to_string(), "TeXGyreTermesX-Regular");
+            push(
+                40.0 + i as f32 * 5.0,
+                200.0,
+                10.0,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
         }
         push(150.0, 200.0, 10.0, "h", "NewTXMI");
         push(155.2, 197.5, 7.0, "t", "NewTXMI7");
@@ -36760,7 +37031,13 @@ mod tests {
         // The relation is followed by a math space, not a digit advance.
         push(168.0, 200.0, 10.0, "1", "TeXGyreTermesX-Regular");
         for (i, ch) in " achieves a bound".chars().enumerate() {
-            push(177.0 + i as f32 * 5.0, 200.0, 10.0, &ch.to_string(), "TeXGyreTermesX-Regular");
+            push(
+                177.0 + i as f32 * 5.0,
+                200.0,
+                10.0,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
         }
         drop(push);
         let refs: Vec<&Glyph> = glyphs.iter().collect();
@@ -36858,7 +37135,12 @@ mod tests {
             id += 1;
         };
         for (i, ch) in "where ".chars().enumerate() {
-            push(40.0 + i as f32 * 5.0, 4.5, &ch.to_string(), "TeXGyreTermesX-Regular");
+            push(
+                40.0 + i as f32 * 5.0,
+                4.5,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
         }
         push(70.0, 5.7, "≈", "txsys");
         push(78.2, 4.5, "1", "TeXGyreTermesX-Regular");
@@ -36868,13 +37150,21 @@ mod tests {
         push(94.2, 4.5, "1", "TeXGyreTermesX-Regular");
         push(98.7, 4.5, "6", "TeXGyreTermesX-Regular");
         for (i, ch) in ". We construct".chars().enumerate() {
-            push(106.0 + i as f32 * 5.0, 4.5, &ch.to_string(), "TeXGyreTermesX-Regular");
+            push(
+                106.0 + i as f32 * 5.0,
+                4.5,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
         }
         drop(push);
         let refs: Vec<&Glyph> = glyphs.iter().collect();
         let groups = super::placeholder_groups(&refs, 9.0);
         let holed: std::collections::HashSet<u32> = groups.iter().flatten().copied().collect();
-        for glyph in glyphs.iter().filter(|g| g.matrix[4] >= 70.0 && g.matrix[4] < 104.0) {
+        for glyph in glyphs
+            .iter()
+            .filter(|g| g.matrix[4] >= 70.0 && g.matrix[4] < 104.0)
+        {
             assert!(
                 holed.contains(&glyph.id),
                 "{} at {} left outside: {groups:?}",
@@ -40306,7 +40596,13 @@ mod tests {
             dy: 4.0,
             host_y: 492.0,
         }];
-        carry_formula_with_line(&drawn, &y_before, &mut shifts, &page_extraction(Vec::new()), &HashMap::default());
+        carry_formula_with_line(
+            &drawn,
+            &y_before,
+            &mut shifts,
+            &page_extraction(Vec::new()),
+            &HashMap::default(),
+        );
         assert!(
             (shifts[0].dy - 22.0).abs() < 0.01,
             "formula dy {} did not follow the 18pt pull",
@@ -40319,7 +40615,13 @@ mod tests {
             dy: 18.0,
             host_y: f32::NAN,
         };
-        carry_formula_with_line(&drawn, &y_before, std::slice::from_mut(&mut listing), &page_extraction(Vec::new()), &HashMap::default());
+        carry_formula_with_line(
+            &drawn,
+            &y_before,
+            std::slice::from_mut(&mut listing),
+            &page_extraction(Vec::new()),
+            &HashMap::default(),
+        );
         assert!(
             (listing.dy - 18.0).abs() < 0.01,
             "a listing shift was pulled twice"
@@ -41443,7 +41745,7 @@ mod tests {
     fn a_bridge_does_not_jump_over_a_hole() {
         // `p θ − B`: `θ` is its own hole between `p` and `B`. Bridging `p` to
         // `B` over it seated `θ` after `B`.
-        let glyphs = vec![
+        let glyphs = [
             math_glyph(1, 100.0, 400.0, "p", true),
             math_glyph(2, 110.0, 400.0, "θ", true),
             math_glyph(3, 120.0, 400.0, "−", true),
@@ -41453,7 +41755,10 @@ mod tests {
         let mut groups = vec![vec![1], vec![2], vec![4]];
         bridge_formula_groups(&refs, 10.0, &mut groups);
         assert!(groups.contains(&vec![1]), "{groups:?}");
-        assert!(groups.iter().any(|g| g.contains(&2) && g.contains(&4)), "{groups:?}");
+        assert!(
+            groups.iter().any(|g| g.contains(&2) && g.contains(&4)),
+            "{groups:?}"
+        );
     }
 
     fn math_glyph(id: u32, x: f32, y: f32, text: &str, math: bool) -> Glyph {
@@ -41805,7 +42110,13 @@ mod tests {
         // above the words. They are scripts of this line.
         let mut glyphs: Vec<Glyph> = Vec::new();
         for (i, ch) in "a triple where the maps table names".chars().enumerate() {
-            glyphs.push(math_glyph(i as u32, 50.0 + i as f32 * 10.0, 625.4, &ch.to_string(), false));
+            glyphs.push(math_glyph(
+                i as u32,
+                50.0 + i as f32 * 10.0,
+                625.4,
+                &ch.to_string(),
+                false,
+            ));
         }
         let mut hash = math_glyph(100, 199.0, 629.0, "", false);
         hash.font_name = "HJVLE+stmary10".into();
@@ -41816,7 +42127,12 @@ mod tests {
         glyphs.push(star);
         let refs: Vec<&Glyph> = glyphs.iter().collect();
         let lines = ink_lines(&refs);
-        assert_eq!(lines.len(), 1, "{:?}", lines.iter().map(|line| line.y).collect::<Vec<_>>());
+        assert_eq!(
+            lines.len(),
+            1,
+            "{:?}",
+            lines.iter().map(|line| line.y).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -41847,7 +42163,12 @@ mod tests {
             .collect();
         let refs: Vec<&Glyph> = glyphs.iter().collect();
         let groups = placeholder_groups(&refs, 9.96);
-        assert!(groups.iter().any(|group| group.contains(&5) && group.contains(&4)), "{groups:?}");
+        assert!(
+            groups
+                .iter()
+                .any(|group| group.contains(&5) && group.contains(&4)),
+            "{groups:?}"
+        );
     }
 
     #[test]
@@ -41859,14 +42180,29 @@ mod tests {
         let mut id = 0u32;
         for y in [100.0f32, 88.0, 76.0] {
             for (k, word) in "prose words here".chars().enumerate() {
-                glyphs.push(math_glyph(id, 50.0 + k as f32 * 6.0, y, &word.to_string(), false));
+                glyphs.push(math_glyph(
+                    id,
+                    50.0 + k as f32 * 6.0,
+                    y,
+                    &word.to_string(),
+                    false,
+                ));
                 id += 1;
             }
         }
         let wrap_start = id;
-        for (k, (text, math)) in [("a", false), ("n", false), ("d", false), ("κ", true), ("=", true), ("{", true), ("v", true), ("∈", true)]
-            .iter()
-            .enumerate()
+        for (k, (text, math)) in [
+            ("a", false),
+            ("n", false),
+            ("d", false),
+            ("κ", true),
+            ("=", true),
+            ("{", true),
+            ("v", true),
+            ("∈", true),
+        ]
+        .iter()
+        .enumerate()
         {
             glyphs.push(math_glyph(id, 50.0 + k as f32 * 6.0, 64.0, text, *math));
             id += 1;
@@ -41878,8 +42214,14 @@ mod tests {
         }
         let refs: Vec<&Glyph> = glyphs.iter().collect();
         let display = display_equation_line_ids(&refs);
-        assert!((wrap_start..wrap_end).all(|id| !display.contains(&id)), "{display:?}");
-        assert!((wrap_end..id).all(|id| display.contains(&id)), "{display:?}");
+        assert!(
+            (wrap_start..wrap_end).all(|id| !display.contains(&id)),
+            "{display:?}"
+        );
+        assert!(
+            (wrap_end..id).all(|id| display.contains(&id)),
+            "{display:?}"
+        );
     }
 
     #[test]
@@ -42240,7 +42582,13 @@ mod tests {
             host_y: 367.0,
         }];
         let line_copy = line.clone();
-        carry_formula_with_line(&[line], &[367.0], &mut shifts, &page_extraction(Vec::new()), &HashMap::default());
+        carry_formula_with_line(
+            &[line],
+            &[367.0],
+            &mut shifts,
+            &page_extraction(Vec::new()),
+            &HashMap::default(),
+        );
         assert!(
             (shifts[0].dy - 24.0).abs() < 0.1,
             "the hole moved with the line, dy {}",
@@ -42258,7 +42606,13 @@ mod tests {
             dy: 12.0,
             host_y: 367.0,
         }];
-        carry_formula_with_line(&[blank, line_copy], &[367.0, 367.0], &mut shifts, &page_extraction(Vec::new()), &HashMap::default());
+        carry_formula_with_line(
+            &[blank, line_copy],
+            &[367.0, 367.0],
+            &mut shifts,
+            &page_extraction(Vec::new()),
+            &HashMap::default(),
+        );
         assert!(
             (shifts[0].dy - 24.0).abs() < 0.1,
             "a blank slice kept the hole, dy {}",
@@ -51318,7 +51672,13 @@ ET",
         // More prose letters so prose_carries_inline_math / detached see a sentence.
         let mut glyphs = vec![radical];
         for (i, ch) in "tokens while map is".chars().enumerate() {
-            let mut g = ink_glyph(10 + i as u32, 120.0 + i as f32 * 5.0, 319.0, 10.0, &ch.to_string());
+            let mut g = ink_glyph(
+                10 + i as u32,
+                120.0 + i as f32 * 5.0,
+                319.0,
+                10.0,
+                &ch.to_string(),
+            );
             g.font_name = "Times-Roman".into();
             glyphs.push(g);
         }
@@ -51438,7 +51798,12 @@ ET",
             diagnostics: vec![],
         };
         let line = test_draw(403.7, 520.0, 9.0, "。在骨干", vec![1, 2]);
-        let hits = drawn_over_script_ink(&[line.clone()], &extraction, &HashSet::default(), &[]);
+        let hits = drawn_over_script_ink(
+            std::slice::from_ref(&line),
+            &extraction,
+            &HashSet::default(),
+            &[],
+        );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].1, vec![7], "only the script glyph counts");
         // Moved clear of the text with its formula: no collision.
@@ -51450,7 +51815,10 @@ ET",
             host_y: 520.0,
         }];
         let erased: HashSet<u32> = [7].into_iter().collect();
-        assert!(drawn_over_script_ink(&[line.clone()], &extraction, &erased, &shifts).is_empty());
+        assert!(
+            drawn_over_script_ink(std::slice::from_ref(&line), &extraction, &erased, &shifts)
+                .is_empty()
+        );
         // Erased and not moved: it is not painted.
         assert!(drawn_over_script_ink(&[line], &extraction, &erased, &[]).is_empty());
     }
@@ -56025,8 +56393,14 @@ q\n1 0 0 1 120.056 265.599 cm\n[]0 d 0 J 0.398 w 0 0 m 15.047 0 l S\nQ\n"
 mod stix_text_faces {
     #[test]
     fn four_glued_holes_keep_the_paragraph_in_the_source() {
-        assert_eq!(crate::rewrite::glued_hole_run("uses ⟦7⟧ + ⟦8⟧⟦9⟧⟦10⟧⟦11⟧). A flow"), 4);
-        assert_eq!(crate::rewrite::glued_hole_run("video ⟦0⟧ ⟦1⟧, where ⟦2⟧⟦3⟧ = 16"), 2);
+        assert_eq!(
+            crate::rewrite::glued_hole_run("uses ⟦7⟧ + ⟦8⟧⟦9⟧⟦10⟧⟦11⟧). A flow"),
+            4
+        );
+        assert_eq!(
+            crate::rewrite::glued_hole_run("video ⟦0⟧ ⟦1⟧, where ⟦2⟧⟦3⟧ = 16"),
+            2
+        );
         assert_eq!(crate::rewrite::glued_hole_run("no formula"), 0);
     }
 
@@ -56038,4 +56412,3 @@ mod stix_text_faces {
         assert!(super::is_math_font("STIXTwoMath-Regular"));
     }
 }
-

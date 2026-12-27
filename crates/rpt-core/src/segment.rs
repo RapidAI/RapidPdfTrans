@@ -61,7 +61,12 @@ pub fn segment_placed(
 ) -> Segmentation {
     let lines = rejoin_formula_fragments(raw_lines(glyphs));
     if flags.skip_tables {
-        return assemble(lines, flags, regions, pages);
+        let mut out = assemble(lines, flags, regions, pages);
+        merge_title_case_sentence_openers(&mut out.segments, glyphs);
+        for (id, segment) in out.segments.iter_mut().enumerate() {
+            segment.id = id as u32;
+        }
+        return out;
     }
     // The cells a table run would keep. Translated, one segment must not
     // run across two of them.
@@ -77,7 +82,123 @@ pub fn segment_placed(
         .collect();
     let mut out = assemble(lines, flags, regions, pages);
     split_table_cells(&mut out.segments, glyphs, &cells);
+    merge_title_case_sentence_openers(&mut out.segments, glyphs);
+    for (id, segment) in out.segments.iter_mut().enumerate() {
+        segment.id = id as u32;
+    }
     out
+}
+
+/// `The Situations With Adversarial Generations` is the first line of a
+/// paragraph. Title case and wide word gaps made each word its own segment,
+/// and the Chinese was painted back at those English positions. A header row
+/// has no sentence under it, so it stays split.
+fn merge_title_case_sentence_openers(segments: &mut Vec<Segment>, glyphs: &[Glyph]) {
+    let by_id: HashMap<u32, &Glyph> = glyphs.iter().map(|glyph| (glyph.id, glyph)).collect();
+    let baseline = |segment: &Segment| -> Option<(u32, f32, f32, f32)> {
+        let mut ys = Vec::new();
+        let mut left = f32::MAX;
+        let mut right = f32::MIN;
+        for id in &segment.glyph_ids {
+            let glyph = by_id.get(id)?;
+            if glyph.unicode.trim().is_empty() {
+                continue;
+            }
+            ys.push(glyph.matrix[5]);
+            left = left.min(glyph.bbox[0].min(glyph.bbox[2]));
+            right = right.max(glyph.bbox[0].max(glyph.bbox[2]));
+        }
+        if ys.is_empty() {
+            return None;
+        }
+        ys.sort_by(|a, b| a.total_cmp(b));
+        Some((segment.page_index, ys[ys.len() / 2], left, right))
+    };
+    let top_line = |segment: &Segment| -> Option<(u32, f32, f32)> {
+        let mut top = f32::MIN;
+        for id in &segment.glyph_ids {
+            let glyph = by_id.get(id)?;
+            if glyph.unicode.trim().is_empty() {
+                continue;
+            }
+            top = top.max(glyph.matrix[5]);
+        }
+        if !top.is_finite() {
+            return None;
+        }
+        let mut left = f32::MAX;
+        for id in &segment.glyph_ids {
+            let glyph = by_id.get(id)?;
+            if glyph.unicode.trim().is_empty() || (glyph.matrix[5] - top).abs() > 1.0 {
+                continue;
+            }
+            left = left.min(glyph.bbox[0].min(glyph.bbox[2]));
+        }
+        Some((segment.page_index, top, left))
+    };
+    let title_word = |text: &str| {
+        let text = text.trim();
+        !text.is_empty()
+            && !text.contains(' ')
+            && text
+                .chars()
+                .find(|ch| ch.is_ascii_alphabetic())
+                .is_some_and(|ch| ch.is_ascii_uppercase())
+            && text.chars().all(|ch| ch.is_ascii_alphabetic())
+    };
+    let mut index = 0usize;
+    while index < segments.len() {
+        if !title_word(&segments[index].text) {
+            index += 1;
+            continue;
+        }
+        let Some((page, y, left, _)) = baseline(&segments[index]) else {
+            index += 1;
+            continue;
+        };
+        let mut end = index + 1;
+        while end < segments.len() && title_word(&segments[end].text) {
+            let Some((next_page, next_y, next_left, _)) = baseline(&segments[end]) else {
+                break;
+            };
+            if next_page != page || (next_y - y).abs() > 0.8 || next_left < left {
+                break;
+            }
+            end += 1;
+        }
+        if end - index < 2 {
+            index += 1;
+            continue;
+        }
+        // The other column can sit between this line and its wrap. The wrap
+        // segment may already hold the rest of the paragraph, so its median
+        // baseline is not the first line.
+        let continuation = (end..segments.len()).find(|&at| {
+            let next = segments[at].text.trim_start();
+            if !next.starts_with(|ch: char| ch.is_lowercase() || ch == '(') {
+                return false;
+            }
+            let Some((next_page, next_top, next_left)) = top_line(&segments[at]) else {
+                return false;
+            };
+            next_page == page
+                && y - next_top <= 18.0
+                && y - next_top > 0.8
+                && (next_left - left).abs() <= 8.0
+        });
+        if continuation.is_none() {
+            index = end;
+            continue;
+        }
+        let mut merged = segments[index].clone();
+        for piece in &segments[index + 1..end] {
+            merged.glyph_ids.extend(piece.glyph_ids.iter().copied());
+            merged.text.push(' ');
+            merged.text.push_str(piece.text.trim());
+        }
+        segments.splice(index..end, [merged]);
+        index += 1;
+    }
 }
 
 /// `Mean   Through.` heads two columns of one table row. Read as one
@@ -357,7 +478,9 @@ fn set_symbol_base(glyph: &Glyph) -> bool {
                 || ('\u{1D49C}'..='\u{1D4CF}').contains(&ch)
                 || ('\u{1D538}'..='\u{1D56B}').contains(&ch)
         })
-        || (font.contains("CMSY") && text.chars().all(|ch| ch.is_ascii_uppercase()) && !text.is_empty())
+        || (font.contains("CMSY")
+            && text.chars().all(|ch| ch.is_ascii_uppercase())
+            && !text.is_empty())
 }
 
 fn raw_lines(glyphs: &[Glyph]) -> Vec<Vec<&Glyph>> {
@@ -5088,8 +5211,14 @@ fn worded_ruled_tables(
             // Two tables can share a rule width. A body paragraph or a
             // section heading between their rules is the next region, not
             // another row of one grid.
-            if ruled_band_breaks(lines, first.page_index, rules[end - 1].bbox[1], rules[end].bbox[1], first.bbox[0], first.bbox[2])
-            {
+            if ruled_band_breaks(
+                lines,
+                first.page_index,
+                rules[end - 1].bbox[1],
+                rules[end].bbox[1],
+                first.bbox[0],
+                first.bbox[2],
+            ) {
                 break;
             }
             end += 1;
@@ -5498,7 +5627,7 @@ fn join_entry_values(
             && text.chars().filter(|ch| ch.is_alphabetic()).count() >= 3
             && text.chars().next().is_some_and(char::is_uppercase)
     };
-    let shapes: Vec<Option<Shape>> = segments.iter().map(|seg| shape(seg)).collect();
+    let shapes: Vec<Option<Shape>> = segments.iter().map(shape).collect();
     let labels: Vec<usize> = (0..segments.len())
         .filter(|&index| is_label(&segments[index].text) && shapes[index].is_some())
         .collect();
@@ -7660,9 +7789,7 @@ fn math_script_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         // not a competing script. Skipping every is_math_script host left `CA`
         // unattached (23658 p3); only skip raised script atoms the mark does
         // not sit on.
-        if is_math_script(other)
-            && !script_sits_on_math(line, other, other.size.max(1.0))
-        {
+        if is_math_script(other) && !script_sits_on_math(line, other, other.size.max(1.0)) {
             continue;
         }
         if numeral
@@ -7721,9 +7848,7 @@ fn math_script_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         // `A^{CA}`: the script sticks out past a one-glyph base line. When it
         // sits on that math letter, the host's right edge is not a fence
         // (23658 p3).
-        if line.left < other.left - size
-            || (line.right > other.right + size && !word && !on_math)
-        {
+        if line.left < other.left - size || (line.right > other.right + size && !word && !on_math) {
             continue;
         }
         // A superscript rises well under an em. `𝑘` of `𝑦𝑘` in the row above,
@@ -7783,9 +7908,10 @@ fn is_math_mark(text: &str) -> bool {
 fn is_numeral_script(line: &VisualLine<'_>) -> bool {
     (1..=8).contains(&line.glyphs.len())
         && line.text.chars().any(|ch| ch.is_ascii_digit())
-        && line.text.chars().all(|ch| {
-            ch.is_ascii_digit() || ch.is_whitespace() || "()[]+−-/,′".contains(ch)
-        })
+        && line
+            .text
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch.is_whitespace() || "()[]+−-/,′".contains(ch))
 }
 
 /// The numeral starts immediately after a digit, letter, or closing delimiter
@@ -7876,8 +8002,9 @@ fn is_math_script(line: &VisualLine<'_>) -> bool {
         return true;
     }
     let width = line.right - line.left;
-    let symbol =
-        |glyph: &Glyph| math_font_glyph(glyph) || vector_symbol_glyph(glyph) || tex_script_face(glyph);
+    let symbol = |glyph: &Glyph| {
+        math_font_glyph(glyph) || vector_symbol_glyph(glyph) || tex_script_face(glyph)
+    };
     width <= line.size.max(1.0) * 6.0
         && (1..=6).contains(&line.glyphs.len())
         && line.glyphs.iter().any(|glyph| symbol(glyph))
@@ -8097,8 +8224,7 @@ fn formula_script_host(index: usize, lines: &[VisualLine<'_>], body: f32) -> Opt
         let other_body = page_body_size(lines, other.page);
         // Baseline math atoms are is_math_script but may be the base (`u` of
         // `u^{cond,clean}`); only skip scripts the mark does not sit on.
-        if (is_math_script(other)
-            && !script_sits_on_math(line, other, other.size.max(1.0)))
+        if (is_math_script(other) && !script_sits_on_math(line, other, other.size.max(1.0)))
             || is_extended_formula_script(other, other_body)
         {
             continue;
@@ -8268,9 +8394,13 @@ fn keep_low_prose_math(lines: &[VisualLine<'_>]) -> Vec<(u32, String)> {
         // `Where the projections are parameter matrices … and W^O …` is a
         // sentence. The formula runs are placeholders; the words translate.
         // A line that is only the formula stays in the source.
-        if prose_letter_count(&line.glyphs) >= 18
-            || follows_prose_sentence(index, lines)
-            || runs_into_prose(index, lines)
+        // `u_i^2, K type of B u_7^2 < K_a` is the wrap of the display above.
+        // `of` is a function word, so the prose-sentence test used to
+        // translate that label into the formula.
+        if !display_equation_glyphs(&line.glyphs)
+            && (prose_letter_count(&line.glyphs) >= 18
+                || follows_prose_sentence(index, lines)
+                || runs_into_prose(index, lines))
         {
             continue;
         }
@@ -8333,8 +8463,7 @@ fn runs_into_prose(index: usize, lines: &[VisualLine<'_>]) -> bool {
     let last = line
         .text
         .split(|ch: char| !ch.is_ascii_alphabetic())
-        .filter(|word| !word.is_empty())
-        .last()
+        .rfind(|word| !word.is_empty())
         .unwrap_or("");
     if !matches!(
         last,
@@ -10284,9 +10413,14 @@ mod tests {
                 x += 8.0;
             }
         }
-        for (offset, (ch, at)) in [('−', ten_at), ('4', ten_at + 3.4), ('−', paren_at), ('1', paren_at + 3.4)]
-            .into_iter()
-            .enumerate()
+        for (offset, (ch, at)) in [
+            ('−', ten_at),
+            ('4', ten_at + 3.4),
+            ('−', paren_at),
+            ('1', paren_at + 3.4),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut glyph = wide(100 + offset as u32, at, 203.3, &ch.to_string(), 3.4, 6.6);
             glyph.font_name = if ch == '−' {
@@ -12771,7 +12905,14 @@ mod tests {
     fn a_raised_exponent_hole_is_not_a_column_gutter() {
         // `hidden tensor in ℝ^{D×(1+f)×h×w}, which`: the exponent is drawn
         // 3.6pt up, so on its own y it leaves a 57pt hole after `ℝ`.
-        let mut lead = block(0, 108.0, 251.6, 240.0, 10.0, "This produces a hidden tensor in ");
+        let mut lead = block(
+            0,
+            108.0,
+            251.6,
+            240.0,
+            10.0,
+            "This produces a hidden tensor in ",
+        );
         lead.font_name = "NimbusRomNo9L-Regu".into();
         let mut set = block(1, 349.4, 251.6, 7.2, 10.0, "R");
         set.font_name = "MSBM10".into();
@@ -15819,22 +15960,62 @@ mod tests {
     #[test]
     fn orphan_hyphen_tail_adopts_the_line_below_not_the_right_column() {
         let glyphs = vec![
-            block(0, 70.9, 332.9, 170.0, 10.0, "Language Models for KB Construction"),
+            block(
+                0,
+                70.9,
+                332.9,
+                170.0,
+                10.0,
+                "Language Models for KB Construction",
+            ),
             block(1, 245.2, 332.9, 45.6, 10.0, "The knowl-"),
-            block(2, 70.9, 321.0, 218.0, 10.0, "edge implicitly stored in language models"),
-            block(3, 70.9, 309.0, 218.0, 10.0, "is widely used for constructing KBs."),
-            block(4, 306.1, 700.0, 218.0, 10.0, "We position our work as an analysis of"),
-            block(5, 306.1, 688.0, 218.0, 10.0, "the intermediate step of elicitation."),
+            block(
+                2,
+                70.9,
+                321.0,
+                218.0,
+                10.0,
+                "edge implicitly stored in language models",
+            ),
+            block(
+                3,
+                70.9,
+                309.0,
+                218.0,
+                10.0,
+                "is widely used for constructing KBs.",
+            ),
+            block(
+                4,
+                306.1,
+                700.0,
+                218.0,
+                10.0,
+                "We position our work as an analysis of",
+            ),
+            block(
+                5,
+                306.1,
+                688.0,
+                218.0,
+                10.0,
+                "the intermediate step of elicitation.",
+            ),
         ];
         let texts: Vec<_> = segment_glyphs(&glyphs)
             .iter()
             .map(|seg| seg.text.clone())
             .collect();
         assert!(
-            texts.iter().any(|text| text.contains("The knowledge implicitly")),
+            texts
+                .iter()
+                .any(|text| text.contains("The knowledge implicitly")),
             "{texts:?}"
         );
-        assert!(!texts.iter().any(|text| text.contains("knowlWe")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.contains("knowlWe")),
+            "{texts:?}"
+        );
     }
 
     /// `… in the domain of` / `𝑅𝑖−1 takes 𝑂(𝑁𝑤) time.`: the wrap opens

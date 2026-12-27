@@ -906,6 +906,10 @@ pub fn replay_extraction(
             // The same glyphs can be cut into different holes after a layout
             // fix. The saved sentence is still that paragraph.
             text
+        } else if let Some(text) = stitch_saved_glyphs(seg, extraction, saved, &seg.text) {
+            // A title-case opener was saved as one translation per word.
+            // The rejoined line still uses those words, in glyph order.
+            text
         } else {
             let preview: String = seg.text.chars().take(48).collect();
             // A layout check after a hole change: the changed segments keep
@@ -984,8 +988,7 @@ fn lookup_saved_glyphs(
     let flat = filled_source_text(seg, extraction)
         .unwrap_or_else(|| segment_flat_text(extraction, &seg.glyph_ids));
     if let Some((_, item)) = best {
-        if let Some(adapted) =
-            rehole_translation(&item.source, &item.translated, &seg.text, &flat)
+        if let Some(adapted) = rehole_translation(&item.source, &item.translated, &seg.text, &flat)
         {
             return Some(adapted);
         }
@@ -1018,9 +1021,7 @@ fn lookup_saved_glyphs(
     if let Some(adapted) = rehole_translation(&item.source, &item.translated, &seg.text, &flat) {
         return Some(adapted);
     }
-    if let Some(adapted) =
-        rehole_from_glyph_formulas(item, &seg.text, &seg.glyph_ids, extraction)
-    {
+    if let Some(adapted) = rehole_from_glyph_formulas(item, &seg.text, &seg.glyph_ids, extraction) {
         return Some(adapted);
     }
     if let Some(adapted) = remap_holes_by_order(&item.translated, &seg.text) {
@@ -1125,13 +1126,9 @@ fn rehole_from_glyph_formulas(
             if grouped.is_empty() {
                 continue;
             }
-            let Some(start) = text.find(&grouped[0]) else {
-                return None;
-            };
+            let start = text.find(&grouped[0])?;
             let last = grouped.last().unwrap();
-            let Some(end_at) = text[start..].find(last) else {
-                return None;
-            };
+            let end_at = text[start..].find(last)?;
             let end = start + end_at + last.len();
             text.replace_range(start..end, &formula);
         }
@@ -1155,7 +1152,10 @@ fn rehole_from_glyph_formulas(
     if current_source.contains('⟦') && !text.contains('⟦') {
         return None;
     }
-    if !text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch)) {
+    if !text
+        .chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    {
         return None;
     }
     Some(text)
@@ -1185,8 +1185,8 @@ fn drop_formula_echo(translated: &str, source: &str, formulas: &[String]) -> Str
             if ch.is_whitespace() || ('\u{4e00}'..='\u{9fff}').contains(&ch) {
                 break;
             }
-            let formula_like = ch.is_ascii_digit()
-                || matches!(ch, '−' | '-' | ')' | '(' | '/' | '=' | '+' | '–');
+            let formula_like =
+                ch.is_ascii_digit() || matches!(ch, '−' | '-' | ')' | '(' | '/' | '=' | '+' | '–');
             if !formula_like {
                 break;
             }
@@ -1259,8 +1259,7 @@ fn stitch_saved_glyphs(
             .iter()
             .filter_map(|id| extraction.glyphs.iter().find(|glyph| glyph.id == *id))
             .min_by(|left, right| {
-                right
-                    .matrix[5]
+                right.matrix[5]
                     .total_cmp(&left.matrix[5])
                     .then(left.matrix[4].total_cmp(&right.matrix[4]))
             })
@@ -1269,9 +1268,7 @@ fn stitch_saved_glyphs(
     parts.sort_by(|left, right| {
         let (lp, ly, lx) = anchor(left).unwrap_or((0, 0.0, 0.0));
         let (rp, ry, rx) = anchor(right).unwrap_or((0, 0.0, 0.0));
-        lp.cmp(&rp)
-            .then(ry.total_cmp(&ly))
-            .then(lx.total_cmp(&rx))
+        lp.cmp(&rp).then(ry.total_cmp(&ly)).then(lx.total_cmp(&rx))
     });
     // A script saved as its own segment sits inside the host sentence. Its
     // glyphs have to rejoin that host before the holes are expanded, or the
@@ -1322,7 +1319,11 @@ fn stitch_saved_glyphs(
         let taken = merged.remove(index);
         let host = if host > index { host - 1 } else { host };
         merged[host].2.extend(taken.2);
-        if taken.0 != taken.1 || !taken.0.chars().all(|ch| ch.is_ascii() || "−–—/".contains(ch) || ch.is_ascii_digit())
+        if taken.0 != taken.1
+            || !taken
+                .0
+                .chars()
+                .all(|ch| ch.is_ascii() || "−–—/".contains(ch) || ch.is_ascii_digit())
         {
             // Keep a translated script only when it is not the formula text
             // the host hole already names.
@@ -1367,12 +1368,17 @@ fn stitch_saved_glyphs(
             let Some(script) = extraction.glyphs.iter().find(|glyph| glyph.id == *id) else {
                 continue;
             };
-            let Some(base) = extraction.glyphs.iter().filter(|glyph| {
-                original.contains(&glyph.id)
-                    && glyph.page_index == script.page_index
-                    && (glyph.matrix[5] - script.matrix[5]).abs() <= 8.0
-                    && glyph.matrix[4] <= script.matrix[4] + 0.4
-            }).max_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4])) else {
+            let Some(base) = extraction
+                .glyphs
+                .iter()
+                .filter(|glyph| {
+                    original.contains(&glyph.id)
+                        && glyph.page_index == script.page_index
+                        && (glyph.matrix[5] - script.matrix[5]).abs() <= 8.0
+                        && glyph.matrix[4] <= script.matrix[4] + 0.4
+                })
+                .max_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]))
+            else {
                 continue;
             };
             let next = extraction
@@ -1399,14 +1405,12 @@ fn stitch_saved_glyphs(
     // The stitched source keeps the paragraph's reading order. The glyph
     // flat can park a radical on the line above, and then the new holes
     // cannot be found.
-    if let Some(adapted) =
-        rehole_translation(
-            &filled_source,
-            &filled_translated,
-            &seg.text,
-            &segment_flat_text(extraction, &seg.glyph_ids),
-        )
-    {
+    if let Some(adapted) = rehole_translation(
+        &filled_source,
+        &filled_translated,
+        &seg.text,
+        &segment_flat_text(extraction, &seg.glyph_ids),
+    ) {
         return Some(adapted);
     }
     // The joined English still spells the formulas the Chinese kept. Cut the
@@ -1610,11 +1614,8 @@ fn insert_script_after_base(text: &str, base: &str, script: &str, next: &str) ->
     let chosen = if hits.len() == 1 {
         Some(hits[0])
     } else if !next.is_empty() {
-        hits.into_iter().find(|start| {
-            text[start + base.len()..]
-                .trim_start()
-                .starts_with(next)
-        })
+        hits.into_iter()
+            .find(|start| text[start + base.len()..].trim_start().starts_with(next))
     } else {
         None
     };
@@ -1655,7 +1656,8 @@ fn split_holes(text: &str) -> Option<(Vec<String>, Vec<String>)> {
 }
 
 fn has_han(text: &str) -> bool {
-    text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+    text.chars()
+        .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
 fn trim_formula_edges(gap: &str, current: &str) -> String {
@@ -1679,7 +1681,7 @@ fn trim_formula_edges(gap: &str, current: &str) -> String {
         .find(|(_, ch)| !ch.is_ascii() || ch.is_ascii_alphabetic())
         .map(|(index, _)| index)
         .unwrap_or(0);
-    if cut > 0 && trimmed[cut..].chars().any(|ch| !ch.is_ascii()) {
+    if cut > 0 && !trimmed[cut..].is_ascii() {
         out = trimmed[cut..].to_string();
     }
     out

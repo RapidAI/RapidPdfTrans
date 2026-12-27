@@ -36,7 +36,13 @@ jobs:
           # during a workspace build. Ask rustc for it here, then smoke it
           # before the Python module overwrites librapidpdftrans.so.
           cargo rustc -p rpt-ffi --release -- --crate-type cdylib
-          so=$(ls -1t target/release/deps/librapidpdftrans-*.so | head -1)
+          # Older Cargo wrote the extra cdylib to target/release/deps. Current
+          # Cargo leaves it under target/release/build/rpt-ffi/<hash>/out.
+          so=$(find target/release -type f -name 'librapidpdftrans-*.so' -printf '%T@\t%p\n' | sort -nr | awk -F '\t' 'NR==1 { print $2 }')
+          if [ -z "$so" ]; then
+            echo "no librapidpdftrans-*.so under target/release" >&2
+            exit 1
+          fi
           cp -a "$so" target/release/librapidpdftrans.so
           cargo build -p rpt-cli --release
       - name: C++ static smoke

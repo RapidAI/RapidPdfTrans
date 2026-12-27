@@ -905,10 +905,7 @@ fn looks_like_section_title(text: &str) -> bool {
     let Some(first) = words[0].chars().next() else {
         return false;
     };
-    if first.is_ascii_lowercase() || words[0].ends_with(',') {
-        return false;
-    }
-    true
+    !(first.is_ascii_lowercase() || words[0].ends_with(','))
 }
 
 pub(crate) fn is_reference_entry(text: &str) -> bool {

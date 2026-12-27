@@ -1277,7 +1277,7 @@ pub(crate) fn apply_formula_hole_widths(
 
 /// Move a closer that wrapped onto the next line, including one that sits
 /// after a space (`LTR` / `）模型`). The closer stays with the previous line.
-fn pull_wrapped_closers(lines: &mut Vec<String>) {
+fn pull_wrapped_closers(lines: &mut [String]) {
     for index in 1..lines.len() {
         let next: Vec<char> = lines[index].chars().collect();
         let mut moved = String::new();
@@ -2538,7 +2538,15 @@ mod tests {
     #[test]
     fn a_seated_hole_token_is_not_a_section_number() {
         assert_eq!(numbered_depth("00\u{3000}，则点积为 01\u{3000}"), None);
-        assert_eq!(heading_level(1, 9.96, false, "00\u{3000}，则点积为 01\u{3000} 02\u{3000}。因此，我们定义"), HeadingLevel::Body);
+        assert_eq!(
+            heading_level(
+                1,
+                9.96,
+                false,
+                "00\u{3000}，则点积为 01\u{3000} 02\u{3000}。因此，我们定义"
+            ),
+            HeadingLevel::Body
+        );
         assert_eq!(numbered_depth("2.2裁判引导"), Some(2));
         assert_eq!(numbered_depth("1 Introduction"), Some(1));
     }
@@ -2893,7 +2901,7 @@ mod tests {
         );
     }
 
-        #[test]
+    #[test]
     fn adjacent_holes_before_a_closer_still_wrap_after_the_first() {
         // `F(x,{W_i})`: holes for x and W sit next to each other but the
         // closer is `)`, not a relation. Do not glue them — that pushed
@@ -2918,7 +2926,7 @@ mod tests {
         }
     }
 
-#[test]
+    #[test]
     fn a_wrap_never_opens_on_a_comma_hole_after_another_hole() {
         // `而 K,V ∈ R …`: adjacent holes for K and ,V must not split so the
         // next line opens on the math comma.
