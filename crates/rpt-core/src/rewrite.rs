@@ -7669,7 +7669,22 @@ fn commit_toc_operators(
                     .get(by_id[id])
                     .is_some_and(|glyph| operator_mark_can_return(glyph, embedded))
             });
-        if marks_return {
+        // A short cell the layout left in the source (`US`, `RBM`) shares
+        // its operator with the remark beside it. The remark can still be
+        // translated: the kept cells are drawn back after the operator is
+        // blanked. A formula or a table mark still holds the operator.
+        let kept_plain = !foreign.is_empty()
+            && foreign.iter().all(|id| {
+                extraction.glyphs.get(by_id[id]).is_some_and(|glyph| {
+                    !glyph.unicode.trim().is_empty()
+                        && !glyph_stays_with_operator(glyph, keep)
+                        && matches!(
+                            keep.get(id).map(String::as_str),
+                            Some("line-kept" | "unchanged" | "english-body")
+                        )
+                })
+            });
+        if marks_return || kept_plain {
             returning_marks.extend(foreign);
         } else if !toc_ok || !foreign.is_empty() {
             blocked.extend(live);
@@ -28079,6 +28094,20 @@ fn close_column_holes_with(
         // a shorter paragraph above resets the pull and leaves a hole
         // between `计算如下：` and equation (1).
         blocks.extend(display_formula_blocks(drawn, extraction, page));
+        // A kept table cell is not a display equation. A dimension bracket
+        // such as `1×1, 64` over `3×3, 64` contains `×`, and the formula
+        // pass can join the next column and push those lines onto the row
+        // below. Table ink stays on its source baseline.
+        blocks.retain(|block| {
+            block.kept_ids.iter().all(|id| {
+                extraction.glyph(*id).is_none_or(|glyph| {
+                    !matches!(
+                        &glyph.disposition,
+                        Disposition::KeptOriginal { reason } if reason == "table"
+                    )
+                })
+            })
+        });
         // 23658 p3: eq. (1) rose 124pt with the shorter paragraph above and
         // `(1)` stayed: the number is a drawn line, its own block, and a
         // block on the formula's row is no hole to close. One row, one pull.

@@ -201,6 +201,64 @@ fn merge_title_case_sentence_openers(segments: &mut Vec<Segment>, glyphs: &[Glyp
     }
 }
 
+/// A wrap under a remark has no reference on its baseline. The next row
+/// does. Split only when at least two baselines are new rows.
+fn split_table_rows<'a>(
+    inked: &[&'a Glyph],
+    glyphs: &'a [Glyph],
+    cells: &HashSet<u32>,
+    size: f32,
+) -> Option<Vec<Vec<&'a Glyph>>> {
+    let mut ordered = inked.to_vec();
+    ordered.sort_by(|a, b| {
+        b.matrix[5]
+            .total_cmp(&a.matrix[5])
+            .then(a.matrix[4].total_cmp(&b.matrix[4]))
+    });
+    let mut baselines: Vec<Vec<&Glyph>> = Vec::new();
+    for glyph in ordered {
+        if let Some(row) = baselines
+            .last_mut()
+            .filter(|row| (row[0].matrix[5] - glyph.matrix[5]).abs() <= size * 0.3)
+        {
+            row.push(glyph);
+        } else {
+            baselines.push(vec![glyph]);
+        }
+    }
+    if baselines.len() < 2 {
+        return None;
+    }
+    let left_cell = |row: &[&Glyph]| {
+        let left = row
+            .iter()
+            .map(|glyph| glyph_left(glyph))
+            .fold(f32::MAX, f32::min);
+        let y = row[0].matrix[5];
+        let page = row[0].page_index;
+        glyphs.iter().any(|other| {
+            cells.contains(&other.id)
+                && other.page_index == page
+                && !other.unicode.trim().is_empty()
+                && (other.matrix[5] - y).abs() <= size * 0.35
+                && left - glyph_right(other) >= size * 1.2
+        })
+    };
+    let row_starts = baselines.iter().filter(|row| left_cell(row)).count();
+    if row_starts < 2 {
+        return None;
+    }
+    let mut rows: Vec<Vec<&Glyph>> = Vec::new();
+    for baseline in baselines {
+        if rows.is_empty() || left_cell(&baseline) {
+            rows.push(baseline);
+        } else if let Some(row) = rows.last_mut() {
+            row.extend(baseline);
+        }
+    }
+    (rows.len() >= 2).then_some(rows)
+}
+
 /// `Mean   Through.` heads two columns of one table row. Read as one
 /// segment, `平均吞吐。` was drawn across both cells. A one-line table
 /// segment is cut where the gap is wider than a word space, so each cell is
@@ -226,6 +284,23 @@ fn split_table_cells(segments: &mut Vec<Segment>, glyphs: &[Glyph], cells: &Hash
                 .iter()
                 .all(|glyph| (glyph.matrix[5] - inked[0].matrix[5]).abs() <= size * 0.3);
         let in_table = inked.iter().all(|glyph| cells.contains(&glyph.id));
+        if in_table && !one_line && members.len() == segment.glyph_ids.len() {
+            // Two remarks stacked in one column are separate rows when each
+            // baseline still has its reference cell on the left. Joined, the
+            // Chinese of both rows was painted into the first row's box.
+            if let Some(rows) = split_table_rows(&inked, glyphs, cells, size) {
+                split_any = true;
+                for row in rows {
+                    out.push(Segment {
+                        id: segment.id,
+                        page_index: segment.page_index,
+                        glyph_ids: row.iter().map(|glyph| glyph.id).collect(),
+                        text: line_text(&row).trim().to_string(),
+                    });
+                }
+                continue;
+            }
+        }
         if !one_line || !in_table || members.len() != segment.glyph_ids.len() {
             out.push(segment);
             continue;
@@ -5344,14 +5419,12 @@ fn ruled_line_is_prose(line: &VisualLine<'_>, lines: &[VisualLine<'_>], rule_wid
         // A remarks cell sits to the right of its reference, and the
         // reference sits to the left of the remarks. Either neighbor means
         // this baseline is a table row, not a paragraph that ends the grid.
-        let gap = if other.left >= line.right - 1.0 {
-            other.left - line.right
-        } else if other.right <= line.left + 1.0 {
-            line.left - other.right
-        } else {
-            return false;
-        };
-        gap >= size * 1.2
+        // A long reference can leave less than 1.2em before its remark.
+        // The two lines are still separate cells: they do not overlap.
+        if other.left >= line.right - 1.0 || other.right <= line.left + 1.0 {
+            return true;
+        }
+        false
     });
     if shared || column_gap(line) >= size * 1.55 {
         return false;
@@ -11314,6 +11387,62 @@ mod tests {
         );
         assert!(texts.iter().any(|text| text.contains("Score")), "{texts:?}");
         assert!(seg.kept.iter().all(|(_, reason)| reason != "table"));
+    }
+
+    #[test]
+    fn stacked_table_remarks_stay_on_their_own_rows() {
+        let body =
+            "This sentence is long enough to count as ordinary body text in the column today.";
+        let glyphs = vec![
+            wide(0, 72.0, 740.0, body, 360.0, 10.0),
+            wide(
+                1,
+                72.0,
+                700.0,
+                "Table 2: Papers using the method on each task.",
+                360.0,
+                10.0,
+            ),
+            wide(2, 72.0, 670.0, "Chen et al. (2015)", 90.0, 8.0),
+            wide(
+                3,
+                200.0,
+                670.0,
+                "Glaucoma detection with an end-to-end CNN.",
+                220.0,
+                8.0,
+            ),
+            wide(4, 72.0, 658.0, "Burlina et al. (2016)", 100.0, 8.0),
+            wide(
+                5,
+                200.0,
+                658.0,
+                "Age-related macular degeneration detection.",
+                220.0,
+                8.0,
+            ),
+            wide(6, 72.0, 500.0, body, 360.0, 10.0),
+        ];
+        let seg = segment_with(
+            &glyphs,
+            &SegmentFlags {
+                skip_figures: true,
+                skip_tables: false,
+            },
+        );
+        let texts: Vec<_> = seg.segments.iter().map(|item| item.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Glaucoma detection with an end-to-end CNN."),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&"Age-related macular degeneration detection."),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("CNN. Age-related")),
+            "remarks from two rows were joined: {texts:?}"
+        );
     }
 
     #[test]
