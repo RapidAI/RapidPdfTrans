@@ -900,7 +900,13 @@ pub fn replay_extraction(
             translated.push(Some(seg.text.clone()));
             continue;
         }
-        let Some(text) = lookup_saved(&seg.text, &saved_map) else {
+        let text = if let Some(text) = lookup_saved(&seg.text, &saved_map) {
+            text
+        } else if let Some(text) = lookup_saved_glyphs(seg, extraction, saved) {
+            // The same glyphs can be cut into different holes after a layout
+            // fix. The saved sentence is still that paragraph.
+            text
+        } else {
             let preview: String = seg.text.chars().take(48).collect();
             // A layout check after a hole change: the changed segments keep
             // their source and are listed, the rest replays.
@@ -927,6 +933,330 @@ pub fn replay_extraction(
         0,
         cache_hits,
     )
+}
+
+/// The paragraph is the same glyphs even when a later hole pass rewrites
+/// `51/40 = 1.275 > s` as `⟦0⟧`. Match that saved sentence and put the new
+/// holes back into its translation.
+fn lookup_saved_glyphs(
+    seg: &Segment,
+    extraction: &Extraction,
+    saved: &[TranslatedSegment],
+) -> Option<String> {
+    let current: HashSet<u32> = seg.glyph_ids.iter().copied().collect();
+    if current.len() < 8 {
+        return None;
+    }
+    let mut best: Option<(usize, &TranslatedSegment)> = None;
+    let mut tied = false;
+    for item in saved {
+        if item.glyph_ids.len() < 8 || item.translated == item.source {
+            continue;
+        }
+        let overlap = item
+            .glyph_ids
+            .iter()
+            .filter(|id| current.contains(id))
+            .count();
+        let smaller = item.glyph_ids.len().min(current.len());
+        if overlap * 10 < smaller * 9 {
+            continue;
+        }
+        match best {
+            Some((score, _)) if overlap < score => {}
+            Some((score, _)) if overlap == score => tied = true,
+            _ => {
+                best = Some((overlap, item));
+                tied = false;
+            }
+        }
+    }
+    if tied {
+        return None;
+    }
+    let item = best?.1;
+    let flat = filled_source_text(seg, extraction)
+        .unwrap_or_else(|| segment_flat_text(extraction, &seg.glyph_ids));
+    if let Some(adapted) = rehole_translation(&item.source, &item.translated, &seg.text, &flat) {
+        return Some(adapted);
+    }
+    // The saved source can drop a delimiter the glyphs still carry, so the
+    // hole spans do not line up. Keep the Chinese and put the current gaps
+    // back between the same markers.
+    resync_holes(&item.translated, &seg.text)
+}
+
+fn split_holes(text: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let mut gaps = Vec::new();
+    let mut markers = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('⟦') {
+        let end = rest[start..].find('⟧')?;
+        gaps.push(rest[..start].to_string());
+        markers.push(rest[start..start + end + '⟧'.len_utf8()].to_string());
+        rest = &rest[start + end + '⟧'.len_utf8()..];
+    }
+    gaps.push(rest.to_string());
+    Some((gaps, markers))
+}
+
+fn has_han(text: &str) -> bool {
+    text.chars().any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+}
+
+fn trim_formula_edges(gap: &str, current: &str) -> String {
+    if current.trim().is_empty() {
+        return gap
+            .chars()
+            .skip_while(|ch| ch.is_ascii() && !ch.is_ascii_alphabetic())
+            .collect::<String>()
+            .trim_start_matches(|ch: char| ch.is_ascii_digit() || matches!(ch, '.' | ' ' | ','))
+            .to_string();
+    }
+    let mut out = gap.to_string();
+    let lead: String = current.chars().take_while(|ch| ch.is_ascii()).collect();
+    if !lead.trim().is_empty() && out.starts_with(lead.trim_start()) {
+        return out;
+    }
+    // `2 1.2716。我们` : the digits are the old hole's tail, not the sentence.
+    let trimmed = out.trim_start();
+    let cut = trimmed
+        .char_indices()
+        .find(|(_, ch)| !ch.is_ascii() || ch.is_ascii_alphabetic())
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    if cut > 0 && trimmed[cut..].chars().any(|ch| !ch.is_ascii()) {
+        out = trimmed[cut..].to_string();
+    }
+    out
+}
+
+fn resync_holes(saved_translated: &str, current_source: &str) -> Option<String> {
+    let (saved_gaps, saved_markers) = split_holes(saved_translated)?;
+    let (current_gaps, current_markers) = split_holes(current_source)?;
+    if saved_markers.is_empty() || saved_markers != current_markers {
+        return None;
+    }
+    let mut out = String::new();
+    for index in 0..saved_markers.len() {
+        let gap = &saved_gaps[index];
+        if has_han(gap) {
+            out.push_str(&trim_formula_edges(gap, &current_gaps[index]));
+        } else if has_han(&current_gaps[index]) {
+            out.push_str(gap);
+        } else {
+            out.push_str(&current_gaps[index]);
+        }
+        out.push_str(&saved_markers[index]);
+    }
+    let last = saved_gaps.last()?;
+    let current_last = current_gaps.last()?;
+    if has_han(last) {
+        out.push_str(&trim_formula_edges(last, current_last));
+    } else {
+        out.push_str(current_last);
+    }
+    Some(out)
+}
+
+fn filled_source_text(seg: &Segment, extraction: &Extraction) -> Option<String> {
+    let want: HashSet<u32> = seg.glyph_ids.iter().copied().collect();
+    let glyphs: Vec<&crate::glyph::Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|glyph| want.contains(&glyph.id))
+        .collect();
+    let texts = crate::rewrite::placeholder_texts(&glyphs);
+    let mut holes = Vec::new();
+    let mut rest = seg.text.as_str();
+    while let Some(start) = rest.find('⟦') {
+        let end = rest[start..].find('⟧')?;
+        holes.push(&rest[start..start + end + '⟧'.len_utf8()]);
+        rest = &rest[start + end + '⟧'.len_utf8()..];
+    }
+    if holes.len() != texts.len() {
+        return None;
+    }
+    let mut out = seg.text.clone();
+    for (marker, formula) in holes.iter().zip(texts.iter()) {
+        out = out.replacen(marker, formula, 1);
+    }
+    Some(out)
+}
+
+fn segment_flat_text(extraction: &Extraction, ids: &[u32]) -> String {
+    let want: HashSet<u32> = ids.iter().copied().collect();
+    let mut glyphs: Vec<&crate::glyph::Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|glyph| want.contains(&glyph.id) && !glyph.unicode.trim().is_empty())
+        .collect();
+    if glyphs.is_empty() {
+        return String::new();
+    }
+    let mut sizes: Vec<f32> = glyphs.iter().map(|glyph| glyph.font_size.abs()).collect();
+    sizes.sort_by(|left, right| left.total_cmp(right));
+    let body = sizes[sizes.len() / 2].max(1.0);
+    // A subscript sits below its line. Sorting by raw y reads `ℎ𝑡 = 1` as
+    // `ℎ = 1` and then `𝑡`, and the saved sentence no longer matches.
+    let mut bases: Vec<f32> = glyphs
+        .iter()
+        .filter(|glyph| glyph.font_size.abs() >= body * 0.85)
+        .map(|glyph| glyph.matrix[5])
+        .collect();
+    bases.sort_by(|left, right| right.total_cmp(left));
+    bases.dedup_by(|left, right| (*left - *right).abs() <= body * 0.35);
+    let line_of = |glyph: &crate::glyph::Glyph| -> f32 {
+        bases
+            .iter()
+            .copied()
+            .min_by(|left, right| {
+                (glyph.matrix[5] - left)
+                    .abs()
+                    .total_cmp(&(glyph.matrix[5] - right).abs())
+            })
+            .unwrap_or(glyph.matrix[5])
+    };
+    glyphs.sort_by(|left, right| {
+        line_of(right)
+            .total_cmp(&line_of(left))
+            .then(left.matrix[4].total_cmp(&right.matrix[4]))
+    });
+    glyphs.iter().map(|glyph| glyph.unicode.as_str()).collect()
+}
+
+fn compact_chars(text: &str) -> Vec<char> {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn hole_runs(source: &str, flat: &str) -> Option<Vec<(String, String)>> {
+    let src = compact_chars(source);
+    let body = compact_chars(flat);
+    hole_runs_from(&src, &body, 0, 0)
+}
+
+fn hole_runs_from(
+    src: &[char],
+    body: &[char],
+    mut si: usize,
+    mut fi: usize,
+) -> Option<Vec<(String, String)>> {
+    let mut runs = Vec::new();
+    while si < src.len() {
+        if src[si] != '⟦' {
+            if fi >= body.len() || body[fi] != src[si] {
+                return None;
+            }
+            si += 1;
+            fi += 1;
+            continue;
+        }
+        let mut markers = String::new();
+        while si < src.len() && src[si] == '⟦' {
+            let mut sj = si + 1;
+            while sj < src.len() && src[sj] != '⟧' {
+                sj += 1;
+            }
+            if sj >= src.len() {
+                return None;
+            }
+            markers.extend(src[si..=sj].iter());
+            si = sj + 1;
+        }
+        let mut literal = Vec::new();
+        let mut sk = si;
+        while sk < src.len() && src[sk] != '⟦' {
+            literal.push(src[sk]);
+            sk += 1;
+        }
+        let start = fi;
+        if literal.is_empty() {
+            let formula: String = body[start..].iter().collect();
+            if formula.is_empty() {
+                return None;
+            }
+            runs.push((markers, formula));
+            return Some(runs);
+        }
+        // `⟦2⟧2` : the first `2` in `√2)≈1.2716` is the radicand, not the
+        // text after the hole. Keep the occurrence that lets the rest match.
+        let mut at = fi;
+        while at + literal.len() <= body.len() {
+            if body[at..at + literal.len()] == literal {
+                let formula: String = body[start..at].iter().collect();
+                if !formula.is_empty() {
+                    if let Some(mut rest) = hole_runs_from(src, body, si, at) {
+                        runs.push((markers, formula));
+                        runs.append(&mut rest);
+                        return Some(runs);
+                    }
+                }
+            }
+            at += 1;
+        }
+        return None;
+    }
+    if fi == body.len() {
+        Some(runs)
+    } else {
+        // Trailing glyphs the source string dropped still belong to the sentence.
+        Some(runs)
+    }
+}
+
+fn replace_compact(text: &str, formula: &str, markers: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let needle: Vec<char> = formula.chars().collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut compact = Vec::new();
+    let mut index_of = Vec::new();
+    for (index, ch) in chars.iter().enumerate() {
+        if !ch.is_whitespace() {
+            compact.push(*ch);
+            index_of.push(index);
+        }
+    }
+    let mut at = 0usize;
+    while at + needle.len() <= compact.len() {
+        if compact[at..at + needle.len()] == needle {
+            let start = index_of[at];
+            let end = index_of[at + needle.len() - 1] + 1;
+            let mut out: String = chars[..start].iter().collect();
+            out.push_str(markers);
+            out.extend(chars[end..].iter());
+            return Some(out);
+        }
+        at += 1;
+    }
+    None
+}
+
+fn rehole_translation(
+    saved_source: &str,
+    saved_translated: &str,
+    current_source: &str,
+    flat: &str,
+) -> Option<String> {
+    if saved_translated == saved_source {
+        return Some(current_source.to_string());
+    }
+    let old_runs = hole_runs(saved_source, flat).unwrap_or_default();
+    let new_runs = hole_runs(current_source, flat)?;
+    let mut text = saved_translated.to_string();
+    for (marker, formula) in &old_runs {
+        if text.contains(marker) {
+            text = text.replace(marker, formula);
+        }
+    }
+    for (markers, formula) in new_runs {
+        text = replace_compact(&text, &formula, &markers)?;
+    }
+    if current_source.contains('⟦') && !text.contains('⟦') {
+        return None;
+    }
+    Some(text)
 }
 
 /// A layout change can split a chapter index off its title, or join two
@@ -9664,6 +9994,30 @@ mod tests {
         let mut again = extraction_from_lines(&["Hello world.", "Second sentence stays."]);
         let err = replay_extraction(&mut again, &opts, &hole).unwrap_err();
         assert!(err.to_string().contains("no saved translation"), "{err}");
+    }
+
+    #[test]
+    fn replay_reholes_a_sentence_whose_formula_was_left_as_text() {
+        let flat = "Since51/40=1.275>s,thisholds";
+        let saved_source = "Since 51/40 = 1.275 ⟦0⟧, this holds";
+        let saved_zh = "由于 51/40 = 1.275 ⟦0⟧，此式成立";
+        let current = "Since ⟦0⟧⟦1⟧, this holds";
+        let got = rehole_translation(saved_source, saved_zh, current, flat).expect("rehole");
+        assert_eq!(got, "由于 ⟦0⟧⟦1⟧，此式成立");
+        let spaced = rehole_translation(
+            saved_source,
+            "由于 51/40 = 1.275 ⟦0⟧，此式成立",
+            current,
+            flat,
+        )
+        .expect("spaced rehole");
+        assert_eq!(spaced, "由于 ⟦0⟧⟦1⟧，此式成立");
+        let synced = resync_holes(
+            "速率 ⟦0⟧，其中 ⟦1⟧ log2(1 + ⟦2⟧2 1.2716。我们构建了 ⟦3⟧",
+            "rate ⟦0⟧ among schedules, where ⟦1⟧ log2⟦2⟧ We construct ⟦3⟧",
+        )
+        .expect("resync");
+        assert_eq!(synced, "速率 ⟦0⟧，其中 ⟦1⟧ log2⟦2⟧。我们构建了 ⟦3⟧");
     }
 
     #[test]

@@ -4119,6 +4119,30 @@ fn stack_delimiter(glyph: &Glyph) -> bool {
 /// Binomials, script atoms (`q_x`, `z^{−d(x,y)}`, `g_{i_1}`), and short formula
 /// runs. Each group is one ⟦N⟧. Layout draws the original glyphs into that
 /// hole, so a superscript stays small and above the base.
+/// Reading-order text of each ⟦N⟧, in the same order the source string names them.
+pub(crate) fn placeholder_texts(glyphs: &[&Glyph]) -> Vec<String> {
+    if glyphs.is_empty() {
+        return Vec::new();
+    }
+    let body = prose_body_size(glyphs);
+    let groups = placeholder_groups(glyphs, body);
+    let by_id = glyph_index_refs(glyphs);
+    groups
+        .iter()
+        .map(|group| {
+            let mut members: Vec<&Glyph> = group
+                .iter()
+                .filter_map(|id| by_id.get(id).map(|index| glyphs[*index]))
+                .collect();
+            members.sort_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
+            members
+                .iter()
+                .map(|glyph| glyph.unicode.as_str())
+                .collect()
+        })
+        .collect()
+}
+
 fn placeholder_groups(glyphs: &[&Glyph], body: f32) -> Vec<Vec<u32>> {
     let body = body.max(1.0);
     let mut groups = two_sided_stack_groups(glyphs, body);
@@ -4342,18 +4366,65 @@ fn absorb_interposed_digits(glyphs: &[&Glyph], body: f32, groups: &mut [Vec<u32>
         // Scripts (`r̂_k(i)`'s `k`) sit off the baseline; the full-size
         // members fix it.
         items.retain(|glyph| glyph.font_size > body * 0.75);
-        if items.len() < 2 {
+        if items.is_empty() {
             continue;
         }
-        let y = items[0].matrix[5];
-        if !items
-            .iter()
-            .all(|glyph| (glyph.matrix[5] - y).abs() < body * 0.1)
+        // A lone operator (`/`, `=`) still owns the digits beside it.
+        if items.len() < 2
+            && !matches!(
+                items[0].unicode.trim(),
+                "/" | "=" | ">" | "<" | "≥" | "≤" | "−" | "+" | "≈" | "."
+            )
         {
+            continue;
+        }
+        // A radical's origin sits above the line (`√2`). That glyph must not
+        // make the whole relation look like two baselines.
+        let mut ys: Vec<f32> = items.iter().map(|glyph| glyph.matrix[5]).collect();
+        ys.sort_by(|left, right| left.total_cmp(right));
+        let y = ys[ys.len() / 2];
+        let on_line = items
+            .iter()
+            .filter(|glyph| (glyph.matrix[5] - y).abs() < body * 0.35)
+            .count();
+        if on_line * 2 < items.len() {
             continue;
         }
         items.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
         let mut add = Vec::new();
+        // `51/40`: the digits sit immediately before the first operator.
+        // They are not between two members, so the pair walk never sees them.
+        let first = items[0];
+        if matches!(
+            first.unicode.trim(),
+            "/" | "=" | ">" | "<" | "≥" | "≤" | "−" | "+" | "≈"
+        ) {
+            let mut edge = first.matrix[4];
+            loop {
+                let next = glyphs
+                    .iter()
+                    .copied()
+                    .filter(|glyph| {
+                        !members.contains(&glyph.id)
+                            && !add.contains(&glyph.id)
+                            && (glyph.matrix[5] - y).abs() < body * 0.1
+                            && glyph_ink_right(glyph) <= edge + 0.4
+                            && glyph_ink_right(glyph) >= edge - body * 0.45
+                            && glyph.unicode.trim().chars().count() == 1
+                            && glyph
+                                .unicode
+                                .trim()
+                                .chars()
+                                .all(|ch| ch.is_ascii_digit() || ch == '.')
+                    })
+                    .max_by(|left, right| glyph_ink_right(left).total_cmp(&glyph_ink_right(right)));
+                let Some(next) = next else {
+                    break;
+                };
+                edge = next.matrix[4];
+                add.push(next.id);
+            }
+        }
         for pair in items.windows(2) {
             let (left, right) = (glyph_ink_right(pair[0]), pair[1].matrix[4]);
             let between: Vec<&Glyph> = glyphs
@@ -4387,21 +4458,73 @@ fn absorb_interposed_digits(glyphs: &[&Glyph], body: f32, groups: &mut [Vec<u32>
                 add.extend(between.iter().map(|glyph| glyph.id));
             }
         }
-        // `−1.377`: the decimal point is the last member. The digits that
-        // touch it finish the number.
+        // `−1.377` and `= 1.275`: the operator is the last member. The
+        // number after a relation is set with a math space, wider than a
+        // digit's own advance, and the decimal point belongs to it.
         let last = items[items.len() - 1];
-        if matches!(last.unicode.trim(), "." | "," | "−" | "+" | "/") {
+        if matches!(
+            last.unicode.trim(),
+            "." | "," | "−" | "+" | "/" | "=" | ">" | "<" | "≥" | "≤" | "≈"
+        ) {
             let mut edge = glyph_ink_right(last);
             loop {
-                let next = glyphs.iter().copied().find(|glyph| {
-                    !members.contains(&glyph.id)
-                        && !add.contains(&glyph.id)
-                        && (glyph.matrix[5] - y).abs() < body * 0.1
-                        && glyph.matrix[4] >= edge - 0.5
-                        && glyph.matrix[4] <= edge + body * 0.15
-                        && glyph.unicode.trim().chars().count() == 1
-                        && glyph.unicode.trim().chars().all(|ch| ch.is_ascii_digit())
-                });
+                let next = glyphs
+                    .iter()
+                    .copied()
+                    .filter(|glyph| {
+                        !members.contains(&glyph.id)
+                            && !add.contains(&glyph.id)
+                            && (glyph.matrix[5] - y).abs() < body * 0.1
+                            && glyph.matrix[4] >= edge - 0.5
+                            && glyph.matrix[4] <= edge + body * 0.40
+                            && glyph.unicode.trim().chars().count() == 1
+                            && glyph
+                                .unicode
+                                .trim()
+                                .chars()
+                                .all(|ch| ch.is_ascii_digit() || ch == '.')
+                    })
+                    .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
+                let Some(next) = next else {
+                    break;
+                };
+                edge = glyph_ink_right(next);
+                add.push(next.id);
+            }
+        }
+        // `≈ 1.2716`: the decimal point is often a math-face glyph already
+        // inside the hole. The digits after it still belong to that number.
+        let mut edge = items
+            .iter()
+            .map(|glyph| glyph_ink_right(glyph))
+            .chain(
+                add.iter()
+                    .filter_map(|id| by_id.get(id).map(|index| glyph_ink_right(glyphs[*index]))),
+            )
+            .fold(f32::MIN, f32::max);
+        let dot = glyphs.iter().copied().find(|glyph| {
+            glyph.unicode.trim() == "."
+                && (glyph.matrix[5] - y).abs() < body * 0.1
+                && glyph.matrix[4] >= edge - 0.6
+                && glyph.matrix[4] <= edge + body * 0.40
+                && (members.contains(&glyph.id) || add.contains(&glyph.id))
+        });
+        if let Some(dot) = dot {
+            edge = glyph_ink_right(dot);
+            loop {
+                let next = glyphs
+                    .iter()
+                    .copied()
+                    .filter(|glyph| {
+                        !members.contains(&glyph.id)
+                            && !add.contains(&glyph.id)
+                            && (glyph.matrix[5] - y).abs() < body * 0.1
+                            && glyph.matrix[4] >= edge - 0.5
+                            && glyph.matrix[4] <= edge + body * 0.40
+                            && glyph.unicode.trim().chars().count() == 1
+                            && glyph.unicode.trim().chars().all(|ch| ch.is_ascii_digit())
+                    })
+                    .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
                 let Some(next) = next else {
                     break;
                 };
@@ -5137,7 +5260,7 @@ fn script_atoms(glyphs: &[&Glyph], body: f32, used: &HashSet<u32>) -> Vec<Vec<u3
     for cluster in clusters.into_values() {
         let mathish = cluster
             .iter()
-            .any(|&index| is_math_font(&glyphs[index].font_name));
+            .any(|&index| display_math_face(&glyphs[index].font_name));
         let (left, right) = index_span(glyphs, &cluster);
         let mut ys: Vec<f32> = cluster
             .iter()
@@ -5163,12 +5286,15 @@ fn script_atoms(glyphs: &[&Glyph], body: f32, used: &HashSet<u32>) -> Vec<Vec<u3
             .iter()
             .all(|&index| is_footnote_symbol(&glyphs[index].unicode))
             && bases.iter().all(|glyph| {
-                !is_math_font(&glyph.font_name)
+                !display_math_face(&glyph.font_name)
                     && glyph.unicode.chars().any(|ch| ch.is_ascii_alphabetic())
             });
         if footnote_on_prose
             || marks_only
-            || (!mathish && !bases.iter().any(|glyph| is_math_font(&glyph.font_name)))
+            || (!mathish
+                && !bases
+                    .iter()
+                    .any(|glyph| display_math_face(&glyph.font_name)))
         {
             continue;
         }
@@ -5426,7 +5552,12 @@ fn newtx_interposed(
     let right = glyph.matrix[4];
     let mut glue = Vec::new();
     for (index, other) in glyphs.iter().enumerate() {
-        if other.id == before.id || other.id == glyph.id || used.contains(&other.id) {
+        if other.id == before.id || other.id == glyph.id {
+            continue;
+        }
+        if used.contains(&other.id) {
+            // A seated subscript still occupies the gap between the base
+            // and the operator. It does not end the formula.
             continue;
         }
         let text = other.unicode.trim();
@@ -5441,6 +5572,19 @@ fn newtx_interposed(
             continue;
         }
         if text == ":" || text.chars().all(|ch| "¯ˆ˜˙¨´`→⃗\u{0304}\u{0302}\u{20D7}".contains(ch)) {
+            glue.push(index);
+            continue;
+        }
+        // `51/40 = 1.275`: the digits and the decimal point sit in the text
+        // face between newtx operators. They belong to that formula.
+        if text.chars().all(|ch| ch.is_ascii_digit() || ch == '.') {
+            glue.push(index);
+            continue;
+        }
+        // `h_t = 1`: the subscript sits between the base and the equals.
+        if other.font_size <= body * 0.84
+            && text.chars().all(|ch| ch.is_ascii_alphanumeric())
+        {
             glue.push(index);
             continue;
         }
@@ -5478,8 +5622,7 @@ fn glyph_runs(glyphs: &[&Glyph], body: f32, used: &HashSet<u32>, newtx: bool) ->
         .filter(|(_, glyph)| {
             !glyph.unicode.trim().is_empty()
                 && if newtx {
-                    inherent_keep(glyph) == Some("formula")
-                        || (!used.contains(&glyph.id) && newtx_operator(glyph))
+                    inherent_keep(glyph) == Some("formula") || newtx_operator(glyph)
                 } else {
                     !used.contains(&glyph.id) && inherent_keep(glyph) == Some("formula")
                 }
@@ -5506,7 +5649,8 @@ fn glyph_runs(glyphs: &[&Glyph], body: f32, used: &HashSet<u32>, newtx: bool) ->
             let glyph = glyphs[index];
             let same = (before.matrix[5] - glyph.matrix[5]).abs() <= body * 0.35;
             let gap = glyph.matrix[4] - before.bbox[2].max(before.matrix[4]);
-            if same && gap <= body * 0.55 && gap >= -body * 0.2 {
+            let script_gap = newtx && gap <= body * 1.35 && gap >= -body * 0.2;
+            if same && (gap <= body * 0.55 || script_gap) && gap >= -body * 0.2 {
                 if !newtx {
                     current.push(index);
                     continue;
@@ -5658,7 +5802,7 @@ pub(crate) fn merge_stacked_paragraphs(
     // stayed English. Only a segment that holds a stack joins a stacked
     // paragraph as a formula.
     for (index, segment) in segments.iter().enumerate() {
-        if spans[index].is_some_and(|span| !span.stacked) {
+        if spans[index].is_some() {
             let owned: Vec<&Glyph> = segment
                 .glyph_ids
                 .iter()
@@ -12190,10 +12334,14 @@ fn glyphs_are_display(glyphs: &[&Glyph]) -> bool {
     // A display may say `and` (`x ∈ A and y ∈ B`) or one operator name
     // (`argmin`). `empty:` and `those:` are the sentence wrapped onto the
     // formula, not a display. Keeping them as one split the set braces.
-    if content_words > 1 || function_words > 1 {
+    // A short roman label inside the formula (`K type of B`) is still the
+    // display when the math faces carry the line.
+    if function_words > 1 || content_words > 3 || (content_words > 1 && letters >= 16) {
         return false;
     }
-    content_names.iter().all(|word| display_operator_name(word))
+    content_names.iter().all(|word| {
+        display_operator_name(word) || (letters < 16 && word.len() <= 4)
+    })
 }
 
 /// `argmin` on its own line is the equation. `empty` and `those` are prose
@@ -20815,6 +20963,8 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
     let own: HashSet<u32> = glyphs.iter().map(|glyph| glyph.id).collect();
     let mut prev_right = f32::MIN;
     let mut next_left = f32::MAX;
+    let mut prev_ids = Vec::new();
+    let mut next_ids = Vec::new();
     for glyph in &extraction.glyphs {
         if glyph.page_index != first.page_index
             || own.contains(&glyph.id)
@@ -20830,9 +20980,33 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
         let g_right = glyph.bbox[0].max(glyph.bbox[2]);
         if g_left >= right - 0.5 {
             next_left = next_left.min(g_left);
+            next_ids.push(glyph);
         } else if g_right <= left + 0.5 {
             prev_right = prev_right.max(g_right);
+            prev_ids.push(glyph);
         }
+    }
+    // The other column's body line can share this baseline. A run that
+    // fills a column is that paragraph, not the next cell of a table.
+    let run_width = |ids: &[&Glyph]| {
+        if ids.is_empty() {
+            return 0.0;
+        }
+        let left = ids
+            .iter()
+            .map(|glyph| glyph.bbox[0].min(glyph.bbox[2]))
+            .fold(f32::MAX, f32::min);
+        let right = ids
+            .iter()
+            .map(|glyph| glyph.bbox[0].max(glyph.bbox[2]))
+            .fold(f32::MIN, f32::max);
+        right - left
+    };
+    if run_width(&prev_ids) > size * 12.0 {
+        prev_right = f32::MIN;
+    }
+    if run_width(&next_ids) > size * 12.0 {
+        next_left = f32::MAX;
     }
     // Cells are apart by more than a word space. A word or symbol right
     // against the label is the same sentence, not the next cell.
@@ -36421,6 +36595,151 @@ mod tests {
             kept.contains("⟨x, y,z⟩"),
             "a finished pair before 是 was stripped: {kept}"
         );
+    }
+
+    #[test]
+    fn newtx_inline_formulas_become_holes() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push = |x: f32, y: f32, size: f32, text: &str, font: &str| {
+            let mut glyph = ink_glyph(id, x, y, size, text);
+            glyph.font_name = font.into();
+            glyph.bbox = [x, y - 2.0, x + size * 0.5, y + size * 0.7];
+            glyphs.push(glyph);
+            id += 1;
+        };
+        // `The classical choice h_t = 1 achieves`
+        for (i, ch) in "The classical choice ".chars().enumerate() {
+            push(40.0 + i as f32 * 5.0, 200.0, 10.0, &ch.to_string(), "TeXGyreTermesX-Regular");
+        }
+        push(150.0, 200.0, 10.0, "h", "NewTXMI");
+        push(155.2, 197.5, 7.0, "t", "NewTXMI7");
+        push(159.0, 200.0, 10.0, "=", "txmiaX");
+        // The relation is followed by a math space, not a digit advance.
+        push(168.0, 200.0, 10.0, "1", "TeXGyreTermesX-Regular");
+        for (i, ch) in " achieves a bound".chars().enumerate() {
+            push(177.0 + i as f32 * 5.0, 200.0, 10.0, &ch.to_string(), "TeXGyreTermesX-Regular");
+        }
+        drop(push);
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let groups = super::placeholder_groups(&refs, 10.0);
+        let holed: std::collections::HashSet<u32> = groups.iter().flatten().copied().collect();
+        let h = glyphs
+            .iter()
+            .find(|g| g.unicode == "h" && g.font_name.contains("NewTXMI"))
+            .unwrap();
+        let eq = glyphs.iter().find(|g| g.unicode == "=").unwrap();
+        let one = glyphs
+            .iter()
+            .find(|g| g.unicode == "1" && g.font_name.contains("TeXGyre"))
+            .unwrap();
+        assert!(
+            holed.contains(&h.id) && holed.contains(&eq.id) && holed.contains(&one.id),
+            "newtx h_t = 1 was not a hole: {groups:?}"
+        );
+        let display = crate::detmap::HashSet::default();
+        let unholed = super::unholed_formula_line_ids(&refs, &display);
+        assert!(
+            unholed.is_empty(),
+            "holed newtx inline math still looked unholed: {unholed:?}"
+        );
+    }
+
+    #[test]
+    fn newtx_numeric_relation_is_one_hole() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push = |x: f32, width: f32, text: &str, font: &str| {
+            let mut glyph = ink_glyph(id, x, 200.0, 10.0, text);
+            glyph.font_name = font.into();
+            glyph.bbox = [x, 198.0, x + width, 207.0];
+            glyphs.push(glyph);
+            id += 1;
+        };
+        for (i, ch) in "Since ".chars().enumerate() {
+            push(
+                40.0 + i as f32 * 5.0,
+                4.5,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
+        }
+        // `51/40 = 1.275 > s` with the math space after `=`.
+        push(70.0, 4.5, "5", "TeXGyreTermesX-Regular");
+        push(74.5, 4.5, "1", "TeXGyreTermesX-Regular");
+        push(79.0, 4.1, "/", "txsys");
+        push(83.1, 4.5, "4", "TeXGyreTermesX-Regular");
+        push(87.6, 4.5, "0", "TeXGyreTermesX-Regular");
+        push(94.6, 5.7, "=", "txmiaX");
+        push(102.8, 4.5, "1", "TeXGyreTermesX-Regular");
+        push(107.3, 2.2, ".", "NewTXMI");
+        push(109.5, 4.5, "2", "TeXGyreTermesX-Regular");
+        push(114.0, 4.5, "7", "TeXGyreTermesX-Regular");
+        push(118.5, 4.5, "5", "TeXGyreTermesX-Regular");
+        push(125.5, 5.7, ">", "NewTXMI");
+        push(133.7, 4.5, "s", "NewTXMI");
+        for (i, ch) in ", this holds".chars().enumerate() {
+            push(
+                142.0 + i as f32 * 5.0,
+                4.5,
+                &ch.to_string(),
+                "TeXGyreTermesX-Regular",
+            );
+        }
+        drop(push);
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let groups = super::placeholder_groups(&refs, 10.0);
+        let holed: std::collections::HashSet<u32> = groups.iter().flatten().copied().collect();
+        for needle in ["5", "1", "/", "4", "0", "=", ".", "2", "7", ">", "s"] {
+            let glyph = glyphs.iter().find(|g| g.unicode == needle).unwrap();
+            assert!(
+                holed.contains(&glyph.id),
+                "{needle} left outside the relation hole: {groups:?}"
+            );
+        }
+        let prose = glyphs.iter().find(|g| g.unicode == "S").unwrap();
+        assert!(
+            !holed.contains(&prose.id),
+            "the sentence was swallowed by the hole: {groups:?}"
+        );
+    }
+
+    #[test]
+    fn newtx_decimal_after_approx_stays_in_the_hole() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push = |x: f32, width: f32, text: &str, font: &str| {
+            let mut glyph = ink_glyph(id, x, 200.0, 9.0, text);
+            glyph.font_name = font.into();
+            glyph.bbox = [x, 198.0, x + width, 207.0];
+            glyphs.push(glyph);
+            id += 1;
+        };
+        for (i, ch) in "where ".chars().enumerate() {
+            push(40.0 + i as f32 * 5.0, 4.5, &ch.to_string(), "TeXGyreTermesX-Regular");
+        }
+        push(70.0, 5.7, "≈", "txsys");
+        push(78.2, 4.5, "1", "TeXGyreTermesX-Regular");
+        push(82.8, 2.2, ".", "NewTXMI");
+        push(85.2, 4.5, "2", "TeXGyreTermesX-Regular");
+        push(89.7, 4.5, "7", "TeXGyreTermesX-Regular");
+        push(94.2, 4.5, "1", "TeXGyreTermesX-Regular");
+        push(98.7, 4.5, "6", "TeXGyreTermesX-Regular");
+        for (i, ch) in ". We construct".chars().enumerate() {
+            push(106.0 + i as f32 * 5.0, 4.5, &ch.to_string(), "TeXGyreTermesX-Regular");
+        }
+        drop(push);
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let groups = super::placeholder_groups(&refs, 9.0);
+        let holed: std::collections::HashSet<u32> = groups.iter().flatten().copied().collect();
+        for glyph in glyphs.iter().filter(|g| g.matrix[4] >= 70.0 && g.matrix[4] < 104.0) {
+            assert!(
+                holed.contains(&glyph.id),
+                "{} at {} left outside: {groups:?}",
+                glyph.unicode,
+                glyph.matrix[4]
+            );
+        }
     }
 
     #[test]

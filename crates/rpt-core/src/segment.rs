@@ -5085,6 +5085,13 @@ fn worded_ruled_tables(
         };
         let mut end = start + 1;
         while end < rules.len() && same(rules[end]) {
+            // Two tables can share a rule width. A body paragraph or a
+            // section heading between their rules is the next region, not
+            // another row of one grid.
+            if ruled_band_breaks(lines, first.page_index, rules[end - 1].bbox[1], rules[end].bbox[1], first.bbox[0], first.bbox[2])
+            {
+                break;
+            }
             end += 1;
         }
         let count = end - start;
@@ -5134,6 +5141,9 @@ fn worded_ruled_tables(
             continue;
         }
         for line in inside {
+            if ruled_line_is_prose(line, lines, right - left) {
+                continue;
+            }
             for glyph in &line.glyphs {
                 if !all_ids.contains(&glyph.id) {
                     out.push((glyph.id, "table".to_string()));
@@ -5142,6 +5152,61 @@ fn worded_ruled_tables(
         }
     }
     out
+}
+
+/// A full-measure sentence or a numbered heading between two rules ends
+/// the table. Wrapped cells stay inside their column and are not this break.
+fn ruled_band_breaks(
+    lines: &[VisualLine<'_>],
+    page: u32,
+    upper: f32,
+    lower: f32,
+    left: f32,
+    right: f32,
+) -> bool {
+    let width = (right - left).max(1.0);
+    lines.iter().any(|line| {
+        line.page == page
+            && line.y < upper - 0.5
+            && line.y > lower + 0.5
+            && line.left >= left - 1.0
+            && line.right <= right + 1.0
+            && ruled_line_is_prose(line, lines, width)
+    })
+}
+
+fn ruled_line_is_prose(line: &VisualLine<'_>, lines: &[VisualLine<'_>], rule_width: f32) -> bool {
+    if caption_kind(&line.text).is_some() {
+        return false;
+    }
+    // A header or a numeric row shares its baseline with the next cell.
+    // A body paragraph and a section heading do not.
+    let size = line.size.max(1.0);
+    let shared = lines.iter().any(|other| {
+        other.page == line.page
+            && (other.y - line.y).abs() <= size * 0.35
+            && (other.left - line.left).abs() > 1.0
+            && other.left >= line.right - 1.0
+    });
+    if shared || column_gap(line) >= size * 1.55 {
+        return false;
+    }
+    // `10 of 10, once` starts with a number, so the section test accepts it.
+    // A real heading is a short title-case label with no comma.
+    if let Some((_, rest)) = section_heading_index(line.text.trim()) {
+        if !rest.contains(',')
+            && title_case_heading(rest)
+            && rest.chars().filter(|ch| ch.is_alphabetic()).count() >= 4
+        {
+            return true;
+        }
+    }
+    if is_display_heading(line) {
+        return true;
+    }
+    let width = line.right - line.left;
+    let words = line.text.split_whitespace().count();
+    width >= rule_width.max(1.0) * 0.72 && words >= 8
 }
 
 /// The line wraps a caption: a chain of left-aligned lines one leading
@@ -7502,7 +7567,8 @@ fn math_font_glyph(glyph: &Glyph) -> bool {
     let upper = glyph.font_name.to_ascii_uppercase();
     // `txsym`/`pxsys` are the TX/PX fonts' symbol and blackboard faces.
     let math = [
-        "CMMI", "CMSY", "CMEX", "MSAM", "MSBM", "STIX", "TXSY", "PXSY", "TXEX", "PXEX",
+        "CMMI", "CMSY", "CMEX", "MSAM", "MSBM", "STIX", "TXSY", "PXSY", "TXEX", "PXEX", "TXMI",
+        "NEWTX",
     ]
     .iter()
     .any(|needle| upper.contains(needle))
@@ -8973,6 +9039,73 @@ mod tests {
         let mut ids: Vec<_> = added.iter().map(|(id, _)| *id).collect();
         ids.sort();
         assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8], "{added:?}");
+    }
+
+    #[test]
+    fn a_paragraph_and_heading_between_two_ruled_tables_stay_prose() {
+        let texts = [
+            (1, 60.0, 720.0, "Arm"),
+            (2, 300.0, 720.0, "State"),
+            (3, 60.0, 700.0, "V1"),
+            (4, 300.0, 700.0, "done"),
+            (5, 60.0, 680.0, "V2"),
+            (6, 300.0, 680.0, "done"),
+            (
+                7,
+                60.0,
+                640.0,
+                "The kind of chat showed no difference in these trials together.",
+            ),
+            (8, 60.0, 610.0, "6 Limits"),
+            (9, 60.0, 580.0, "Arm"),
+            (10, 300.0, 580.0, "Reason"),
+            (11, 60.0, 560.0, "Q3"),
+            (12, 300.0, 560.0, "not done"),
+            (13, 60.0, 540.0, "Q4"),
+            (14, 300.0, 540.0, "absent"),
+        ];
+        let glyphs: Vec<Glyph> = texts
+            .iter()
+            .map(|(id, x, y, text)| glyph(*id, *x, *y, text, false))
+            .collect();
+        let lines: Vec<VisualLine<'_>> = glyphs
+            .iter()
+            .map(|g| VisualLine {
+                glyphs: vec![g],
+                text: g.unicode.clone(),
+                page: 0,
+                y: g.matrix[5],
+                left: g.matrix[4],
+                right: g.matrix[4] + if g.unicode.len() > 20 { 420.0 } else { 80.0 },
+                size: 10.0,
+                font: g.font_name.clone(),
+                toc: false,
+                sole_on_baseline: true,
+            })
+            .collect();
+        let rule = |y: f32| PaintedRegion {
+            page_index: 0,
+            bbox: [50.0, y, 550.0, y],
+            kind: "path".into(),
+        };
+        let regions = vec![
+            rule(730.0),
+            rule(712.0),
+            rule(670.0),
+            rule(590.0),
+            rule(572.0),
+            rule(530.0),
+        ];
+        let added = worded_ruled_tables(&lines, &[], &regions);
+        let ids: Vec<_> = added.iter().map(|(id, _)| *id).collect();
+        assert!(
+            !ids.contains(&7) && !ids.contains(&8),
+            "prose between tables was kept as a cell: {added:?}"
+        );
+        assert!(
+            ids.contains(&1) && ids.contains(&11),
+            "real table cells were released: {added:?}"
+        );
     }
 
     #[test]
