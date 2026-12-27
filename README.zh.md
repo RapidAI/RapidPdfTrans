@@ -261,7 +261,7 @@ go test ./...
 
 `.github/workflows/release-cli.yml` 在 `main`、`v*` tag 和 `workflow_dispatch` 上构建 Linux x86_64 与 aarch64 的 `rpt`（glibc 和 musl）。与 `workspace.package.version` 同名的 tag 会把这些压缩包挂到 GitHub Release。推送到 `main` 只上传构建产物。
 
-不构建 32 位 macOS：没有对应的托管 runner，当前 CPython 也不提供 32 位 macOS 安装包。musllinux wheel 只覆盖 x86_64 和 aarch64，因为 Rust 没有 `i686-unknown-linux-musl` 或 `armv7-unknown-linux-musleabihf` 的宿主编译器，而 cibuildwheel 在目标容器里编译。Intel macOS 使用 `macos-15-intel`；GitHub 已不再提供 `macos-13`。PyPI 上传使用仓库 secret `PYPI_APIKEY`（PyPI API token），并设置 `skip-existing`。不使用 trusted publishing。
+不构建 32 位 macOS：没有对应的托管 runner，当前 CPython 也不提供 32 位 macOS 安装包。musllinux wheel 只覆盖 x86_64 和 aarch64，因为 Rust 没有 `i686-unknown-linux-musl` 或 `armv7-unknown-linux-musleabihf` 的宿主编译器，而 cibuildwheel 在目标容器里编译。Intel macOS 使用 `macos-15-intel`，Apple Silicon 使用 `macos-15`。GitHub 已不再提供 `macos-13` 和 `macos-14`。PyPI 上传使用仓库 secret `PYPI_APIKEY`（PyPI API token），并设置 `skip-existing`。不使用 trusted publishing。
 
 ## 翻译器
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Apple Silicon SDK and wheel jobs run on `macos-15`. GitHub retired the `macos-14` runner, so those jobs never started.
 - SDK packaging and the CI shared-library smoke find the cdylib in Cargo's current build output. Cargo no longer writes that library to `release/deps`.
 - The Go binding links `librapidpdftrans.a` by path, so `go test` accepts the flag on toolchains that reject `-l:`.
 - A stacked dimension cell stays one bracketed block, a column push ignores a paragraph whose source box runs through the table, and comma-separated affiliation marks stay on the author they follow.
