@@ -6318,11 +6318,34 @@ pub(crate) fn is_name_byline(text: &str) -> bool {
     name_tokens(text, 24).is_some()
 }
 
+/// Drop a trailing affiliation run (`* 1,2`, `1,2`) so the name in front
+/// is still a byline. The marks stay in the segment for rewrite.
+fn strip_trailing_author_marks(text: &str) -> &str {
+    let trimmed = text.trim_end();
+    let mut end = trimmed.len();
+    while end > 0 {
+        let ch = trimmed[..end].chars().next_back().unwrap();
+        if ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | ',' | ' ')
+        {
+            end -= ch.len_utf8();
+            continue;
+        }
+        break;
+    }
+    let kept = trimmed[..end].trim_end();
+    if kept.is_empty() {
+        trimmed
+    } else {
+        kept
+    }
+}
+
 /// Title-case name tokens, at least two, at most `max_tokens`.
 /// `Archibald` (9) is still a surname. A byline may include `Uszkoreit` (10).
 /// `Infinitary` is a heading word, so the short-name cap stays at 9.
 fn name_tokens(text: &str, max_tokens: usize) -> Option<Vec<&str>> {
-    let trimmed = text.trim();
+    let stripped = strip_trailing_author_marks(text);
+    let trimmed = stripped.trim();
     // `Overall Objective.` and `Mask Segmentation Loss.` are run-in headings.
     // A byline (`Roberto Infante`) does not end in a period after a full word.
     if heading_period(trimmed) {
@@ -7822,6 +7845,8 @@ mod tests {
             "Software Engineering Consultant"
         ));
         assert!(whole_line_is_personal_name("Dustin Archibald"));
+        assert!(whole_line_is_personal_name("Carlos E. Jimenez* 1,2"));
+        assert!(crate::translate::is_name_byline("Shunyu Yao1,2"));
         assert!(!whole_line_is_personal_name("Finitary Versus Infinitary"));
         assert!(!whole_line_is_personal_name("Ramsey's Theorem"));
         assert!(!whole_line_is_personal_name("Executive Summary"));

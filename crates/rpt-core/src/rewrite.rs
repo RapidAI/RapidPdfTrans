@@ -2147,7 +2147,7 @@ fn affiliation_mark_glyph(glyph: &Glyph) -> bool {
     !text.is_empty()
         && text.chars().count() <= 2
         && text.chars().all(|ch| {
-            ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '#')
+            ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '#' | ',')
         })
 }
 
@@ -28301,6 +28301,12 @@ fn close_column_holes_with(
                 if let Some(above) = placed_chain.iter().rev().find(|placed| {
                     blocks_share_column(placed, &block, placed.size.max(block.size).max(1.0))
                         && placed.source_top > block.source_top + 0.4
+                        // A paragraph that swallowed a header cell (`R@10`)
+                        // has a source top above the table and a body at the
+                        // foot of the page. Its lower edge is not above the
+                        // next cell, so it must not push that cell down.
+                        && placed.source_bottom
+                            >= block.source_top - placed.size.max(block.size).max(1.0) * 0.35
                 }) {
                     let size = above.size.max(block.size).max(1.0);
                     let drawn_gap = above.bottom - (block.top + shift + extra);
@@ -34881,9 +34887,9 @@ fn affil_marker(text: &str) -> bool {
     let text = text.trim();
     !text.is_empty()
         && text.chars().count() <= 2
-        && text
-            .chars()
-            .all(|ch| ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆'))
+        && text.chars().all(|ch| {
+            ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | ',')
+        })
 }
 
 /// Author marks follow a name (`张轩1`). Affiliation marks lead a name (`1新加坡`).

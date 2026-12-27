@@ -229,6 +229,24 @@ fn split_table_rows<'a>(
     if baselines.len() < 2 {
         return None;
     }
+    // A residual-block cell stacks `1×1, 64` over `3×3, 64` inside CMEX
+    // brackets. Those baselines are one diagram, not two remark rows.
+    // Splitting them drops the bracket off `3×3, 64`, and rewrite then
+    // paints the dimension lines on top of each other.
+    if inked
+        .iter()
+        .any(|glyph| glyph.font_name.to_ascii_uppercase().contains("CMEX"))
+    {
+        return None;
+    }
+    let letters = inked
+        .iter()
+        .flat_map(|glyph| glyph.unicode.chars())
+        .filter(|ch| ch.is_alphabetic())
+        .count();
+    if letters < 12 {
+        return None;
+    }
     let left_cell = |row: &[&Glyph]| {
         let left = row
             .iter()
@@ -3098,6 +3116,19 @@ fn toc_mark_glyphs(line: &VisualLine<'_>) -> (Vec<u32>, Vec<u32>) {
         if !leaders && gap < line.size * 0.8 && !next_entry && !trailing {
             continue;
         }
+        // A raised affiliation number (`2` before `Princeton`) is smaller
+        // than the line and sits above its baseline. It is not a contents
+        // page number.
+        let raised = token.ids.iter().all(|id| {
+            line.glyphs.iter().any(|glyph| {
+                glyph.id == *id
+                    && glyph.font_size <= line.size * 0.85
+                    && glyph.matrix[5] > line.y + line.size * 0.12
+            })
+        });
+        if raised {
+            continue;
+        }
         if leaders {
             pages.extend(prev.ids.iter().copied());
         }
@@ -3644,8 +3675,13 @@ fn marker_cluster_host(
         if !near {
             continue;
         }
-        if best.is_none_or(|(_, best_dy)| dy < best_dy) {
-            best = Some((other_index, dy));
+        let leads = other.left - right <= size * 0.8
+            && right <= other.left + size * 0.35
+            && left < other.left;
+        let trails = left + size * 0.2 >= other.right && left - other.right <= size * 1.2;
+        let score = if leads || trails { dy - size } else { dy };
+        if best.is_none_or(|(_, best_score)| score < best_score) {
+            best = Some((other_index, score));
         }
     }
     best.map(|(host, _)| host)
@@ -3671,9 +3707,15 @@ fn marker_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         }
         let span = other.right - other.left;
         // A two-glyph affiliation (`12`, `2*`) can finish about a point past
-        // `right + size`. A larger slack joined unrelated marks and split
-        // hyphenated paragraphs.
-        if line.left < other.left - size || line.right > other.right + size + 1.5 {
+        // `right + size`. `*1,2` is wider, so a comma-separated mark may run
+        // to `size * 1.8`. A larger slack on every mark joined unrelated
+        // marks and split hyphenated paragraphs.
+        let slack = if line.text.contains(',') {
+            size * 1.8
+        } else {
+            size + 1.5
+        };
+        if line.left < other.left - size || line.right > other.right + slack {
             continue;
         }
         if span < size {
@@ -3689,8 +3731,16 @@ fn marker_host(index: usize, lines: &[VisualLine<'_>]) -> Option<usize> {
         if !near {
             continue;
         }
-        if best.is_none_or(|(_, best_dy)| dy < best_dy) {
-            best = Some((other_index, dy));
+        // A raised affiliation number sits just left of its institution.
+        // The previous institution can end within the slack, and taking the
+        // first equal baseline parked `2` on `Princeton University`.
+        let leads = other.left - line.right <= size * 0.8
+            && line.right <= other.left + size * 0.35
+            && line.left < other.left;
+        let trails = line.left + size * 0.2 >= other.right && line.left - other.right <= size * 1.2;
+        let score = if leads || trails { dy - size } else { dy };
+        if best.is_none_or(|(_, best_score)| score < best_score) {
+            best = Some((other_index, score));
         }
     }
     best.map(|(host, _)| host)
@@ -3716,7 +3766,11 @@ fn is_marker_text(text: &str) -> bool {
     !text.is_empty()
         && text.chars().count() <= 2
         && text.chars().all(|ch| {
-            ch.is_ascii_digit() || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '#' | '+')
+            ch.is_ascii_digit()
+                || matches!(
+                    ch,
+                    '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '#' | '+' | ','
+                )
         })
 }
 
@@ -10745,6 +10799,64 @@ mod tests {
     }
 
     #[test]
+    fn comma_separated_affiliation_marks_join_each_author() {
+        // `Carlos∗1,2` and `John∗1,2` share one raised row. The comma is part
+        // of the mark, so the row still splits onto the name on its left.
+        let mut glyphs = Vec::new();
+        let mut id = 0u32;
+        let mut push_run = |text: &str, x: f32, y: f32, size: f32, width: f32, font: &str| {
+            let mut at = x;
+            for ch in text.chars() {
+                let mut item = glyph(id, at, y, &ch.to_string(), false);
+                id += 1;
+                item.font_name = font.into();
+                item.font_size = size;
+                item.bbox = [at, y, at + width, y + size];
+                item.matrix = [size, 0.0, 0.0, size, at, y];
+                glyphs.push(item);
+                at += width;
+            }
+        };
+        push_run(
+            "CarlosJimenez",
+            72.0,
+            100.0,
+            10.0,
+            7.2,
+            "NimbusRomNo9L-Medi",
+        );
+        push_run("*1,2", 166.0, 103.6, 7.0, 3.2, "NimbusRomNo9L-Medi");
+        push_run("JohnYang", 196.0, 100.0, 10.0, 7.2, "NimbusRomNo9L-Medi");
+        push_run("*1,2", 254.0, 103.6, 7.0, 3.2, "NimbusRomNo9L-Medi");
+        let segs = segment_glyphs(&glyphs);
+        let texts: Vec<_> = segs.iter().map(|item| item.text.as_str()).collect();
+        assert!(
+            segs.iter().any(|item| {
+                item.text.contains("CarlosJimenez")
+                    && item.text.contains("1,2")
+                    && item.glyph_ids.contains(&13)
+            }),
+            "first author lost the comma marks: {texts:?}"
+        );
+        assert!(
+            segs.iter().any(|item| {
+                item.text.contains("JohnYang")
+                    && item.text.contains("1,2")
+                    && item.glyph_ids.contains(&25)
+            }),
+            "second author lost the comma marks: {texts:?}"
+        );
+        assert!(
+            segs.iter().all(|item| {
+                let mark_only = item.glyph_ids.iter().all(|id| (13..=16).contains(id))
+                    || item.glyph_ids.iter().all(|id| (25..=28).contains(id));
+                !mark_only
+            }),
+            "comma marks stayed a segment of their own: {texts:?}"
+        );
+    }
+
+    #[test]
     fn a_wide_superscript_stays_on_its_base_and_the_math_line_is_kept() {
         let mut glyphs = Vec::new();
         let mut id = 0u32;
@@ -11442,6 +11554,25 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text.contains("CNN. Age-related")),
             "remarks from two rows were joined: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_dimension_lines_inside_cmex_brackets_stay_one_cell() {
+        let mut upper = wide(0, 120.0, 200.0, "3×3, 64", 36.0, 7.0);
+        upper.font_name = "NimbusRomNo9L-Regu".into();
+        let mut lower = wide(1, 120.0, 192.0, "1×1, 256", 40.0, 7.0);
+        lower.font_name = "NimbusRomNo9L-Regu".into();
+        let mut bracket = wide(2, 112.0, 196.0, "⎣", 6.0, 7.0);
+        bracket.font_name = "CMEX10".into();
+        let mut left = wide(3, 72.0, 196.0, "conv2", 28.0, 7.0);
+        left.font_name = "NimbusRomNo9L-Regu".into();
+        let glyphs = vec![upper, lower, bracket, left];
+        let cells: HashSet<u32> = glyphs.iter().map(|glyph| glyph.id).collect();
+        let inked: Vec<&Glyph> = glyphs.iter().filter(|glyph| glyph.id < 3).collect();
+        assert!(
+            split_table_rows(&inked, &glyphs, &cells, 7.0).is_none(),
+            "a bracketed dimension stack was split into rows"
         );
     }
 

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - SDK packaging and the CI shared-library smoke find the cdylib in Cargo's current build output. Cargo no longer writes that library to `release/deps`.
+- A stacked dimension cell stays one bracketed block, a column push ignores a paragraph whose source box runs through the table, and comma-separated affiliation marks stay on the author they follow.
 - A one-line table cell is not pushed by the column chain, so `US` and `DBN` stay on their row. A title-case line that opens a paragraph is translated as one line, a display wrap such as `Ktype of B` stays in the formula, and the clause after a kept formula stays on that baseline.
 - A numeric results row, and a remarks cell whose neighbor sits on its left, stay inside the ruled table, so the label columns are not rewritten across the rules. A numbered heading stays its own segment and is translated.
 - A kept table cell is not moved as a display formula, a long reference still keeps its remark inside the ruled table, stacked remarks stay on their own rows, and a translated cell redraws the source cells that share its text operator.
