@@ -1052,6 +1052,12 @@ fn rewrite_translation_once(
                         &keep,
                     ) {
                         paint_original.extend(ids);
+                    } else if let Some(ids) =
+                        section_label_siblings(&glyphs, &owners, extraction, &by_id)
+                    {
+                        // `D How Target Choice…` shares one operator. The
+                        // section letter stays, and the heading still translates.
+                        paint_original.extend(ids);
                     } else if foreign_unmapped_math_only(&glyphs, &owners, extraction, &by_id) {
                         // `ℓ` never entered the line, but it shares the
                         // operator with `0, . . . , ℓ`. Blanking the words
@@ -1470,6 +1476,13 @@ fn rewrite_translation_once(
     reflow_split_paragraphs(&mut drawn, extraction, &by_id, &embedded, &mut stack_shifts);
     absorb_inline_fences(&mut succeeded, extraction);
     let y_before: Vec<f32> = drawn.iter().map(|line| line.y).collect();
+    // A math-prose fallback must stay on the source baseline. Mark it before
+    // holes close, or the unused glyphs are collected as a listing and shifted.
+    for (id, reason) in &keep {
+        if reason == "math-prose" {
+            let _ = extraction.mark_kept(*id, "math-prose");
+        }
+    }
     // `10^{-9}` is a two-glyph superscript the sentence text never absorbed.
     // Left in place it caps the translated paragraph and paints on the next heading.
     stack_shifts.extend(claim_orphan_scripts(
@@ -5097,7 +5110,9 @@ fn absorb_radicals(glyphs: &[&Glyph], body: f32, groups: &mut [Vec<u32>]) {
                 .fold(f32::MIN, f32::max);
             let dx = left - glyph.bbox[2].max(glyph.matrix[4]);
             let dy = glyph.matrix[5] - top;
-            if dx < -body * 0.35 || dx > body * 0.85 || dy < -body * 0.15 || dy > body * 1.15 {
+            // The surd origin can sit a few points under the radicand
+            // (`0 ≤ β√≤ 1`). A tighter floor left that radical outside the hole.
+            if dx < -body * 0.35 || dx > body * 0.85 || dy < -body * 0.55 || dy > body * 1.15 {
                 continue;
             }
             let dist = dx.abs() + dy.abs();
@@ -5108,6 +5123,31 @@ fn absorb_radicals(glyphs: &[&Glyph], body: f32, groups: &mut [Vec<u32>]) {
         if let Some((index, _)) = best {
             groups[index].push(glyph.id);
             used.insert(glyph.id);
+            continue;
+        }
+        // `β√≤`: the surd overlaps the relation, so the hole's left edge is
+        // not to the right of the radical. Join only that immediate radicand.
+        let radicand = glyphs
+            .iter()
+            .copied()
+            .filter(|other| {
+                let grouped = groups.iter().any(|ids| ids.contains(&other.id));
+                grouped
+                    && other.id != glyph.id
+                    && other.matrix[4] + 0.4 >= glyph.matrix[4]
+                    && other.matrix[4] <= glyph.bbox[2] + body * 0.25
+                    && (other.matrix[5] - glyph.matrix[5]).abs() <= body * 0.7
+            })
+            .min_by(|left, right| {
+                (left.matrix[4] - glyph.matrix[4])
+                    .abs()
+                    .total_cmp(&(right.matrix[4] - glyph.matrix[4]).abs())
+            });
+        if let Some(radicand) = radicand {
+            if let Some(index) = groups.iter().position(|ids| ids.contains(&radicand.id)) {
+                groups[index].push(glyph.id);
+                used.insert(glyph.id);
+            }
         }
     }
 }
@@ -6875,20 +6915,21 @@ fn prose_paragraph(span: &MathSpan) -> bool {
 /// that also says "and define" or "for some f" is still that equation.
 /// A subscript on that same baseline (`Y_k`, `B_{<k}`) is inline math inside
 /// the sentence, so `Applying this with A = Y_k` still translates.
-/// A translated dense-math line that still carries an English clause
-/// (`For ⟦3⟧ set`) did not seat its formulas. Keep the source paragraph.
+/// A Chinese line that still contains an English clause (`For ⟦3⟧ set`)
+/// did not finish the translation. Identifiers such as `ImportError` stay.
 fn translation_leaves_english_clause(text: &str) -> bool {
-    let mut run = 0usize;
+    if !text.chars().any(is_han_char) {
+        return false;
+    }
     let mut words = 0usize;
-    for ch in text.chars().chain(std::iter::once(' ')) {
-        if ch.is_ascii_alphabetic() {
-            run += 1;
-            continue;
-        }
-        if run >= 3 {
+    for word in text.split(|ch: char| !ch.is_ascii_alphabetic()) {
+        let lower = word.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "for" | "set" | "the" | "and" | "with" | "from" | "that" | "this" | "where" | "then"
+        ) {
             words += 1;
         }
-        run = 0;
     }
     words >= 2
 }
@@ -6902,36 +6943,6 @@ fn dense_math_segment(glyphs: &[&Glyph]) -> bool {
         .filter(|glyph| is_math_font(&glyph.font_name) || display_math_face(&glyph.font_name))
         .count();
     holes >= 3 && math >= 6
-}
-
-/// Hole markers that come back out of order (`⟦6⟧` before `⟦4⟧`) seat the
-/// formulas on the wrong phrases.
-fn holes_out_of_order(text: &str) -> bool {
-    let mut previous = None;
-    let chars: Vec<char> = text.chars().collect();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '⟦' {
-            let mut cursor = index + 1;
-            let mut value = 0usize;
-            let mut digits = 0usize;
-            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
-                value = value * 10 + (chars[cursor] as u8 - b'0') as usize;
-                digits += 1;
-                cursor += 1;
-            }
-            if digits > 0 && cursor < chars.len() && chars[cursor] == '⟧' {
-                if previous.is_some_and(|prev| value < prev) {
-                    return true;
-                }
-                previous = Some(value);
-                index = cursor + 1;
-                continue;
-            }
-        }
-        index += 1;
-    }
-    false
 }
 
 /// Seated formula ink covers another hole or the words beside it.
@@ -7459,6 +7470,43 @@ fn co_translated_operator(
 
 /// Foreign ink that is plain text the model left unchanged. A formula or a
 /// contents mark stays in the operator instead of being redrawn in the body face.
+/// A section letter (`D`, `A.3`) sharing the heading's text operator.
+fn section_label_siblings(
+    segment: &[&Glyph],
+    owners: &HashMap<(u32, u16, usize, usize), Vec<u32>>,
+    extraction: &Extraction,
+    by_id: &HashMap<u32, usize>,
+) -> Option<Vec<u32>> {
+    let inside: HashSet<u32> = segment.iter().map(|glyph| glyph.id).collect();
+    let heading_y = segment.first()?.matrix[5];
+    let mut labels = Vec::new();
+    for glyph in segment {
+        let span = span_of(&glyph.source)?;
+        let key = (span.object_id.0, span.object_id.1, span.start, span.end);
+        let ids = owners.get(&key)?;
+        for id in ids {
+            if inside.contains(id) || labels.contains(id) {
+                continue;
+            }
+            let other = extraction.glyphs.get(by_id[id])?;
+            let text = other.unicode.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let label = text.chars().count() <= 4
+                && text
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+                && (other.matrix[5] - heading_y).abs() < 1.5;
+            if !label {
+                return None;
+            }
+            labels.push(*id);
+        }
+    }
+    (!labels.is_empty()).then_some(labels)
+}
+
 fn plain_echo_siblings(
     segment: &[&Glyph],
     owners: &HashMap<(u32, u16, usize, usize), Vec<u32>>,
@@ -7806,7 +7854,27 @@ fn commit_toc_operators(
                         )
                 })
             });
-        if marks_return || kept_plain {
+        let host_y = live.iter().find_map(|id| {
+            extraction
+                .glyphs
+                .get(by_id[id])
+                .map(|glyph| glyph.matrix[5])
+        });
+        let section_label = !foreign.is_empty()
+            && host_y.is_some_and(|host_y| {
+                foreign.iter().all(|id| {
+                    extraction.glyphs.get(by_id[id]).is_some_and(|glyph| {
+                        let text = glyph.unicode.trim();
+                        !text.is_empty()
+                            && text.chars().count() <= 4
+                            && text
+                                .chars()
+                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '.')
+                            && (glyph.matrix[5] - host_y).abs() < 1.5
+                    })
+                })
+            });
+        if marks_return || kept_plain || section_label {
             returning_marks.extend(foreign);
         } else if !toc_ok || !foreign.is_empty() {
             blocked.extend(live);
@@ -10273,7 +10341,10 @@ fn restore_flattened_powers(text: &str, glyphs: &[&Glyph]) -> String {
             let near = glyph.matrix[4] >= host.matrix[4]
                 && glyph.matrix[4] - glyph_ink_right(host) <= size * 0.4;
             if glyph.page_index != host.page_index
-                || !glyph.unicode.chars().all(|ch| ch.is_ascii_digit())
+                || !glyph
+                    .unicode
+                    .chars()
+                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '−' | '-' | '–'))
                 || !raised
                 || !small
                 || (script_end == index && !near)
@@ -10305,15 +10376,47 @@ fn restore_flattened_powers(text: &str, glyphs: &[&Glyph]) -> String {
                 }
             }
         }
+        // The translation kept `10` and dropped the raised `−9`. Put the
+        // power back on that base instead of leaving the superscript behind.
+        if hits.is_empty() {
+            let base_chars: Vec<char> = base_text.chars().collect();
+            if !base_chars.is_empty() && base_chars.len() <= chars.len() {
+                for start in 0..=chars.len() - base_chars.len() {
+                    let end = start + base_chars.len();
+                    let already_raised = chars.get(end).is_some_and(|ch| {
+                        matches!(
+                            ch,
+                            '⁰' | '¹' | '²' | '³' | '⁴' | '⁵' | '⁶' | '⁷' | '⁸' | '⁹' | '⁻'
+                        )
+                    });
+                    if !already_raised
+                        && chars[start..end] == base_chars[..]
+                        && (start == 0 || !chars[start - 1].is_ascii_alphanumeric())
+                        && (end == chars.len() || !chars[end].is_ascii_alphanumeric())
+                    {
+                        hits.push(start);
+                    }
+                }
+            }
+        }
         if let [start] = hits.as_slice() {
             let raised: String = script
                 .chars()
-                .map(|ch| SUPER[ch.to_digit(10).unwrap_or(0) as usize])
+                .map(|ch| {
+                    ch.to_digit(10)
+                        .map(|digit| SUPER[digit as usize])
+                        .unwrap_or('⁻')
+                })
                 .collect();
             let mut next = String::new();
             next.extend(chars[..start + base_text.chars().count()].iter());
             next.push_str(&raised);
-            next.extend(chars[start + flat_chars.len()..].iter());
+            let consumed = if chars[*start..].starts_with(&flat_chars) {
+                flat_chars.len()
+            } else {
+                base_text.chars().count()
+            };
+            next.extend(chars[start + consumed..].iter());
             out = next;
         }
         index = script_end;
@@ -14339,6 +14442,28 @@ fn push_text_clear_of_ink(
     None
 }
 
+/// A surd origin sits below its radicand. Seat it immediately before that
+/// radicand so `β√≤` does not become `√0 ≤`.
+fn radical_seat_key(glyph: &Glyph, holes: &[&Glyph]) -> (f32, f32) {
+    if !is_radical_char(&glyph.unicode) {
+        return (glyph.matrix[5], glyph.matrix[4]);
+    }
+    let radicand = holes
+        .iter()
+        .copied()
+        .filter(|other| {
+            other.id != glyph.id
+                && other.matrix[4] >= glyph.matrix[4] - 0.5
+                && other.matrix[4] <= glyph.bbox[2] + glyph.font_size.max(1.0) * 0.6
+                && (other.matrix[5] - glyph.matrix[5]).abs() <= glyph.font_size.max(1.0) * 1.2
+        })
+        .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
+    match radicand {
+        Some(radicand) => (radicand.matrix[5], radicand.matrix[4] - 0.05),
+        None => (glyph.matrix[5], glyph.matrix[4]),
+    }
+}
+
 fn seat_formula_holes(
     lines: &mut [Drawn],
     segment_ids: &[u32],
@@ -14360,10 +14485,14 @@ fn seat_formula_holes(
     if holes.is_empty() {
         return;
     }
+    let hole_refs = holes.clone();
     holes.sort_by(|left, right| {
-        right.matrix[5]
-            .total_cmp(&left.matrix[5])
-            .then(left.matrix[4].total_cmp(&right.matrix[4]))
+        let left_key = radical_seat_key(left, &hole_refs);
+        let right_key = radical_seat_key(right, &hole_refs);
+        right_key
+            .0
+            .total_cmp(&left_key.0)
+            .then(left_key.1.total_cmp(&right_key.1))
     });
     let body = prose_body_size(&holes).max(1.0);
     let mut clusters: Vec<Vec<&Glyph>> = Vec::new();
@@ -14622,6 +14751,72 @@ fn find_spaced_literal(text: &str, from: usize, literal: &str) -> Option<usize> 
 /// A closing brace the placeholder groups left behind. The glyph is blanked
 /// with the rest of the line, so the character has to be written back after
 /// the literal it followed (`=24`).
+/// A radical the translator dropped (`⟦1⟧√` became `⟦1⟧`) is still source
+/// ink. Put it back after the hole it followed so the surd is painted again.
+fn restore_dropped_radicals(text: &str, glyphs: &[&Glyph]) -> String {
+    if !text.chars().any(is_han_char) || text.contains('√') {
+        return text.to_string();
+    }
+    let body = prose_body_size(glyphs).max(1.0);
+    let grouped: HashSet<u32> = placeholder_groups(glyphs, body)
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut ordered: Vec<&Glyph> = glyphs
+        .iter()
+        .copied()
+        .filter(|glyph| !glyph.invisible && !glyph.unicode.trim().is_empty())
+        .collect();
+    ordered.sort_by(|left, right| {
+        right.matrix[5]
+            .total_cmp(&left.matrix[5])
+            .then(left.matrix[4].total_cmp(&right.matrix[4]))
+    });
+    let groups = placeholder_groups(glyphs, body);
+    let Some(radical) = ordered
+        .iter()
+        .copied()
+        .find(|glyph| is_radical_char(&glyph.unicode) && !grouped.contains(&glyph.id))
+    else {
+        return text.to_string();
+    };
+    // The radicand is the next glyph to the right. The surd belongs
+    // immediately before that formula, not at the end of the sentence.
+    let radicand = ordered
+        .iter()
+        .copied()
+        .filter(|glyph| {
+            let math = glyph.unicode.chars().any(|ch| ch.is_ascii_digit())
+                || is_math_font(&glyph.font_name)
+                || display_math_face(&glyph.font_name);
+            math && glyph.id != radical.id
+                && glyph.page_index == radical.page_index
+                && glyph.matrix[4] >= radical.matrix[4] - 0.5
+                && glyph.matrix[4] <= radical.bbox[2] + body * 0.6
+                && (glyph.matrix[5] - radical.matrix[5]).abs() <= body * 1.2
+        })
+        .min_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
+    let mut out = text.to_string();
+    if let Some(radicand) = radicand {
+        if let Some(hole) = groups.iter().position(|group| group.contains(&radicand.id)) {
+            let marker = format!("⟦{hole}⟧");
+            if let Some(at) = out.find(&marker) {
+                out.insert(at, '√');
+                return out;
+            }
+        }
+        let needle = radicand.unicode.trim();
+        if !needle.is_empty() {
+            if let Some(at) = out.find(needle) {
+                out.insert(at, '√');
+                return out;
+            }
+        }
+    }
+    out.push('√');
+    out
+}
+
 fn restore_orphan_delimiters(text: &str, glyphs: &[&Glyph]) -> String {
     if glyphs.is_empty() || !text.chars().any(is_han_char) {
         return text.to_string();
@@ -14738,6 +14933,7 @@ fn place_segments(
         // `{L = 40, k = 12}` stores `}` as a math delimiter and never puts it
         // in a placeholder, so rewriting the line blanked the brace.
         let text = restore_orphan_delimiters(&text, &owned);
+        let text = restore_dropped_radicals(&text, &owned);
         let held =
             |glyph: &Glyph, reason: &str| keep.get(&glyph.id).is_some_and(|held| held == reason);
         let mut glyphs: Vec<&Glyph> = owned
@@ -14907,12 +15103,21 @@ fn place_segments(
                     .collect();
                 if dense_math_segment(&glyphs)
                     && (seated_holes_collide(&lines, &own_shifts, extraction, by_id)
-                        || translation_leaves_english_clause(&text)
-                        || holes_out_of_order(&text))
+                        || translation_leaves_english_clause(&text))
                 {
+                    // The whole paragraph stays on its source coordinates.
+                    // Keeping only some glyphs let the rest redraw and the
+                    // kept remainder shift away from `ImportError`.
                     for id in &segment.glyph_ids {
-                        keep.entry(*id).or_insert_with(|| "math-prose".into());
+                        keep.insert(*id, "math-prose".into());
+                        succeeded.remove(id);
                     }
+                    drawn.retain(|line| {
+                        !line
+                            .glyph_ids
+                            .iter()
+                            .any(|id| segment.glyph_ids.contains(id))
+                    });
                     stack_shifts
                         .retain(|shift| !shift.ids.iter().any(|id| segment.glyph_ids.contains(id)));
                     continue;
@@ -28302,7 +28507,11 @@ fn close_column_holes_with(
                     // `unchanged` or `formula`. That ink is still inside the
                     // ruled grid, so a listing shift must not drop `3×3, 64`
                     // onto the row below.
-                    !table_reason && !glyph_in_ruled_table(glyph, extraction)
+                    let prose_fallback = matches!(
+                        &glyph.disposition,
+                        Disposition::KeptOriginal { reason } if reason == "math-prose"
+                    );
+                    !table_reason && !prose_fallback && !glyph_in_ruled_table(glyph, extraction)
                 })
             })
         });
@@ -30258,6 +30467,10 @@ fn display_formula_blocks(drawn: &[Drawn], extraction: &Extraction, page: u32) -
                 && (!glyph.unicode.trim().is_empty() || glyph.unmapped)
                 && away_from_text(glyph)
                 && !glyph_in_ruled_table(glyph, extraction)
+                && !matches!(
+                    &glyph.disposition,
+                    Disposition::KeptOriginal { reason } if reason == "math-prose"
+                )
         })
         .collect();
     pool.sort_by(|left, right| {
@@ -37018,6 +37231,41 @@ mod tests {
             "Related work",
             "(see above) for details)."
         ));
+    }
+
+    #[test]
+    fn identifiers_are_not_an_untranslated_english_clause() {
+        assert!(!super::translation_leaves_english_clause(
+            "检查日志中的 ImportError 和 AttributeError。"
+        ));
+        assert!(super::translation_leaves_english_clause(
+            "对于 ⟦3⟧ For ⟦4⟧ set ⟦5⟧"
+        ));
+    }
+
+    #[test]
+    fn a_dropped_radical_returns_after_its_hole() {
+        let radical = ink_glyph(1, 40.0, 100.0, 10.0, "√");
+        let radicand = ink_glyph(2, 46.0, 100.0, 10.0, "2");
+        let restored = super::restore_dropped_radicals("对数 (1 + 2)", &[&radical, &radicand]);
+        assert!(restored.contains("√2"), "{restored}");
+    }
+
+    #[test]
+    fn a_dropped_minus_power_returns_to_its_base() {
+        let mut one = ink_glyph(1, 10.0, 100.0, 10.0, "1");
+        let mut zero = ink_glyph(2, 16.0, 100.0, 10.0, "0");
+        let mut minus = ink_glyph(3, 22.0, 104.0, 7.0, "−");
+        let mut nine = ink_glyph(4, 26.0, 104.0, 7.0, "9");
+        for glyph in [&mut one, &mut zero, &mut minus, &mut nine] {
+            glyph.font_size = glyph.matrix[0];
+        }
+        let restored =
+            super::restore_flattened_powers("精确到 10 的倍数", &[&one, &zero, &minus, &nine]);
+        assert!(
+            restored.contains('⁻') && restored.contains('⁹'),
+            "{restored}"
+        );
     }
 
     #[test]
