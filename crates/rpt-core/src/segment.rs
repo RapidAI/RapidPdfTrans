@@ -6138,8 +6138,16 @@ fn join_paragraphs(lines: Vec<VisualLine<'_>>) -> Vec<Vec<VisualLine<'_>>> {
                     && hanging_numbered_continuation(prev, &line)
             })
         });
+        // The wrap of `…; Query` starts under the hanging indent, more than
+        // 28pt right of the `Input` line, so the margin test opened a new column.
+        let delimited_slot = columns.iter().position(|column| {
+            column
+                .last()
+                .is_some_and(|prev| hanging_delimited_wrap(prev, &line))
+        });
         let slot = hyphen_slot
             .or(heading_slot)
+            .or(delimited_slot)
             .or(list_slot)
             .or(prose_slot)
             .or_else(|| {
@@ -7183,7 +7191,7 @@ fn continues_paragraph(upper: &VisualLine<'_>, lower: &VisualLine<'_>, measure: 
     if !hyphen && right_aligned_display_wrap(upper, lower) {
         return true;
     }
-    if (upper.left - lower.left).abs() > 36.0 && !hyphen {
+    if (upper.left - lower.left).abs() > 36.0 && !hyphen && !hanging_delimited_wrap(upper, lower) {
         return false;
     }
     // A first-line indent, with the same leading and no extra gap, is a new
@@ -7195,6 +7203,12 @@ fn continues_paragraph(upper: &VisualLine<'_>, lower: &VisualLine<'_>, measure: 
         return false;
     }
     if !hyphen && hanging_list_continuation(upper, lower) {
+        return true;
+    }
+    // `Selected samples R ⊂ D; Query` / `templates Qtmp; …` is one input
+    // line. The wrap hangs to the right of `Input`, so the ordinary indent
+    // test used to split `Query` from `templates`.
+    if !hyphen && hanging_delimited_wrap(upper, lower) {
         return true;
     }
     if !hyphen && lower.left > upper.left + size * 0.55 {
@@ -7470,6 +7484,26 @@ fn text_after_number_x(line: &VisualLine<'_>) -> Option<f32> {
 
 /// The marker sits left of the wrapped lines (` Part 1` / `exploring…`,
 /// `– Chapter 1` / `semantic search`). A new item has its own marker.
+/// A semicolon-delimited line that wraps mid-phrase. The continuation is
+/// indented under the first line and is not the next numbered step.
+fn hanging_delimited_wrap(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
+    let head = upper.text.trim_end();
+    if !head.contains(';') || sentence_end(head) || head.ends_with(';') {
+        return false;
+    }
+    let next = lower.text.trim_start();
+    if next.is_empty() || algorithm_step(next).is_some() {
+        return false;
+    }
+    let size = upper.size.max(lower.size).max(1.0);
+    let dy = upper.y - lower.y;
+    if dy < size * 0.6 || dy > size * 1.8 {
+        return false;
+    }
+    let shift = lower.left - upper.left;
+    shift > size * 0.4 && shift <= size * 8.0 && lower.left < upper.right
+}
+
 fn hanging_list_continuation(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
     if !starts_with_list_marker(&upper.text) || starts_with_list_marker(&lower.text) {
         return false;
@@ -16834,6 +16868,29 @@ mod tests {
         let mut closed = line(&upper, 10.9);
         closed.text = "as shown below.".into();
         assert!(!table_body_wrap(&closed, &line(&tail, 10.9)));
+    }
+
+    #[test]
+    fn a_semicolon_input_line_joins_its_hanging_wrap() {
+        // `Selected samples R; Query` / `templates Qtmp; Teacher LLM M;`
+        let glyphs = vec![
+            block(0, 317.0, 640.0, 183.0, 9.0, "Selected samples R; Query"),
+            block(
+                1,
+                357.0,
+                629.0,
+                140.0,
+                9.0,
+                "templates Qtmp; Teacher LLM M;",
+            ),
+            block(2, 357.0, 618.0, 80.0, 9.0, "Queries per item K"),
+        ];
+        let texts: Vec<_> = segment_glyphs(&glyphs)
+            .iter()
+            .map(|seg| seg.text.clone())
+            .collect();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("Query templates"), "{texts:?}");
     }
 
     #[test]

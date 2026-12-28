@@ -947,6 +947,50 @@ pub fn replay_extraction(
 /// The paragraph is the same glyphs even when a later hole pass rewrites
 /// `51/40 = 1.275 > s` as `⟦0⟧`. Match that saved sentence and put the new
 /// holes back into its translation.
+/// The saved sentence stopped in the middle of a word the current segment
+/// finished, or the current segment is only the opening of the saved one.
+fn saved_tail_diverges(saved: &str, current: &str) -> bool {
+    let saved_tail = tail_token(saved);
+    let current_tail = tail_token(current);
+    if saved_tail.is_empty() || current_tail.is_empty() || saved_tail == current_tail {
+        return false;
+    }
+    let saved_stem = saved_tail.trim_end_matches('-');
+    let current_stem = current_tail.trim_end_matches('-');
+    if saved_stem.is_empty() || current_stem.is_empty() {
+        return false;
+    }
+    // `Sec-` against `Section` or `2.3.`: one ending continues the other, or
+    // the saved ending is a hyphenated break the current sentence completed.
+    let saved_cut = saved_tail.ends_with('-');
+    let current_cut = current_tail.ends_with('-');
+    if saved_cut || current_cut {
+        return !(current_stem.starts_with(saved_stem) || saved_stem.starts_with(current_stem));
+    }
+    let saved_flat = squash_alnum(saved);
+    let current_flat = squash_alnum(current);
+    if saved_flat.is_empty() || current_flat.is_empty() {
+        return false;
+    }
+    (current_flat.starts_with(&saved_flat) && current_flat.len() >= saved_flat.len() + 6)
+        || (saved_flat.starts_with(&current_flat) && saved_flat.len() >= current_flat.len() + 6)
+}
+
+fn tail_token(text: &str) -> String {
+    text.split_whitespace()
+        .next_back()
+        .unwrap_or("")
+        .trim_matches(|ch: char| matches!(ch, '.' | ',' | ';' | ':' | ')' | ']' | '。' | '，'))
+        .to_string()
+}
+
+fn squash_alnum(text: &str) -> String {
+    text.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect()
+}
+
 fn lookup_saved_glyphs(
     seg: &Segment,
     extraction: &Extraction,
@@ -987,6 +1031,14 @@ fn lookup_saved_glyphs(
     }
     let flat = filled_source_text(seg, extraction)
         .unwrap_or_else(|| segment_flat_text(extraction, &seg.glyph_ids));
+    if let Some((_, item)) = best {
+        // A saved line that stopped at `Sec-` shares most of its glyphs with
+        // `… defined in Section 2.3.` Replaying that truncated Chinese paints
+        // `第 Sec- 节`. The tails have to name the same ending.
+        if saved_tail_diverges(&item.source, &seg.text) {
+            best = None;
+        }
+    }
     if let Some((_, item)) = best {
         if let Some(adapted) = rehole_translation(&item.source, &item.translated, &seg.text, &flat)
         {
@@ -10793,6 +10845,18 @@ mod tests {
         let mut loose = extraction_from_lines(&["alpha like this to separate it."]);
         let report = replay_extraction(&mut loose, &opts, &spaced).expect("squashed replay");
         assert_eq!(report.segments[0].translated, "甲像这样以便分开。");
+    }
+
+    #[test]
+    fn a_truncated_saved_tail_does_not_match_the_finished_sentence() {
+        assert!(super::saved_tail_diverges(
+            "criteria defined in Sec-",
+            "criteria defined in Section 2.3."
+        ));
+        assert!(!super::saved_tail_diverges(
+            "criteria defined in Section 2.3.",
+            "criteria defined in Section 2.3."
+        ));
     }
 }
 

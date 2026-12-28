@@ -6875,6 +6875,128 @@ fn prose_paragraph(span: &MathSpan) -> bool {
 /// that also says "and define" or "for some f" is still that equation.
 /// A subscript on that same baseline (`Y_k`, `B_{<k}`) is inline math inside
 /// the sentence, so `Applying this with A = Y_k` still translates.
+/// A translated dense-math line that still carries an English clause
+/// (`For ⟦3⟧ set`) did not seat its formulas. Keep the source paragraph.
+fn translation_leaves_english_clause(text: &str) -> bool {
+    let mut run = 0usize;
+    let mut words = 0usize;
+    for ch in text.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphabetic() {
+            run += 1;
+            continue;
+        }
+        if run >= 3 {
+            words += 1;
+        }
+        run = 0;
+    }
+    words >= 2
+}
+
+/// Enough inline formulas that a bad hole seat scrambles the paragraph.
+fn dense_math_segment(glyphs: &[&Glyph]) -> bool {
+    let body = prose_body_size(glyphs).max(1.0);
+    let holes = placeholder_groups(glyphs, body).len();
+    let math = glyphs
+        .iter()
+        .filter(|glyph| is_math_font(&glyph.font_name) || display_math_face(&glyph.font_name))
+        .count();
+    holes >= 3 && math >= 6
+}
+
+/// Hole markers that come back out of order (`⟦6⟧` before `⟦4⟧`) seat the
+/// formulas on the wrong phrases.
+fn holes_out_of_order(text: &str) -> bool {
+    let mut previous = None;
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '⟦' {
+            let mut cursor = index + 1;
+            let mut value = 0usize;
+            let mut digits = 0usize;
+            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                value = value * 10 + (chars[cursor] as u8 - b'0') as usize;
+                digits += 1;
+                cursor += 1;
+            }
+            if digits > 0 && cursor < chars.len() && chars[cursor] == '⟧' {
+                if previous.is_some_and(|prev| value < prev) {
+                    return true;
+                }
+                previous = Some(value);
+                index = cursor + 1;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    false
+}
+
+/// Seated formula ink covers another hole or the words beside it.
+fn seated_holes_collide(
+    lines: &[Drawn],
+    shifts: &[&ListingShift],
+    extraction: &Extraction,
+    by_id: &HashMap<u32, usize>,
+) -> bool {
+    let mut boxes: Vec<(u32, [f32; 4])> = Vec::new();
+    for shift in shifts {
+        for id in &shift.ids {
+            let Some(glyph) = by_id.get(id).map(|&index| &extraction.glyphs[index]) else {
+                continue;
+            };
+            let mut bbox = ink_box(glyph);
+            bbox[0] += shift.dx;
+            bbox[2] += shift.dx;
+            bbox[1] += shift.dy;
+            bbox[3] += shift.dy;
+            boxes.push((*id, bbox));
+        }
+    }
+    for (index, (id, bbox)) in boxes.iter().enumerate() {
+        for (other_id, other) in boxes.iter().skip(index + 1) {
+            if id == other_id {
+                continue;
+            }
+            let overlap_x = bbox[2].min(other[2]) - bbox[0].max(other[0]);
+            let overlap_y = bbox[3].min(other[3]) - bbox[1].max(other[1]);
+            if overlap_x > 1.2 && overlap_y > 1.2 {
+                return true;
+            }
+        }
+        for line in lines {
+            if !line
+                .text
+                .chars()
+                .any(|ch| !ch.is_ascii_digit() && ch != '\u{3000}')
+            {
+                continue;
+            }
+            let top = line.y + line.size * 0.8;
+            let bottom = line.y - line.size * 0.25;
+            if bbox[3] < bottom || bbox[1] > top {
+                continue;
+            }
+            let mut cursor = line.x;
+            let chars: Vec<char> = line.text.chars().collect();
+            for (at, ch) in chars.iter().enumerate() {
+                let width = line.widths.get(at).copied().unwrap_or(line.size * 0.5);
+                let hole = ch.is_ascii_digit() || *ch == '\u{3000}';
+                if !hole {
+                    let overlap = (cursor + width).min(bbox[2]) - cursor.max(bbox[0]);
+                    if overlap > line.size * 0.35 {
+                        return true;
+                    }
+                }
+                cursor += width + line.gaps.get(at).copied().unwrap_or(0.0);
+            }
+        }
+    }
+    false
+}
+
 fn prose_carries_inline_math(glyphs: &[&Glyph]) -> bool {
     let mut letters = 0usize;
     let mut formula = 0usize;
@@ -14776,6 +14898,25 @@ fn place_segments(
                         }
                     }
                 }
+                // A dense-math paragraph can hole every formula and still
+                // seat those holes on top of each other. Keeping the source
+                // is the same fallback as an unholed formula line.
+                let own_shifts: Vec<&ListingShift> = stack_shifts
+                    .iter()
+                    .filter(|shift| shift.ids.iter().any(|id| segment.glyph_ids.contains(id)))
+                    .collect();
+                if dense_math_segment(&glyphs)
+                    && (seated_holes_collide(&lines, &own_shifts, extraction, by_id)
+                        || translation_leaves_english_clause(&text)
+                        || holes_out_of_order(&text))
+                {
+                    for id in &segment.glyph_ids {
+                        keep.entry(*id).or_insert_with(|| "math-prose".into());
+                    }
+                    stack_shifts
+                        .retain(|shift| !shift.ids.iter().any(|id| segment.glyph_ids.contains(id)));
+                    continue;
+                }
                 seat_formula_holes(
                     &mut lines,
                     &segment.glyph_ids,
@@ -21950,10 +22091,62 @@ fn adopt_unchanged_body_lines(
             lines.push(vec![index]);
         }
     }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
     for mut line in lines {
         line.sort_by(|&left, &right| {
             extraction.glyphs[left].matrix[4].total_cmp(&extraction.glyphs[right].matrix[4])
         });
+        // Several author names share one baseline. Joining them redraws
+        // `John Yang Alexander Wettig` as one run, and the marks after Yang
+        // stay on the source x while the next name slides onto them.
+        let mut run: Vec<usize> = Vec::new();
+        let mut split: Vec<Vec<usize>> = Vec::new();
+        for index in &line {
+            if let Some(&prev) = run.last() {
+                let left = &extraction.glyphs[prev];
+                let right = &extraction.glyphs[*index];
+                let size = left.font_size.max(right.font_size).max(1.0);
+                let gap = right.matrix[4] - left.bbox[2].max(left.matrix[4]);
+                if gap > size * 0.9 {
+                    split.push(std::mem::take(&mut run));
+                }
+            }
+            run.push(*index);
+        }
+        if !run.is_empty() {
+            split.push(run);
+        }
+        let name_runs = split
+            .iter()
+            .filter(|piece| {
+                let glyphs: Vec<&Glyph> = piece
+                    .iter()
+                    .map(|&index| &extraction.glyphs[index])
+                    .collect();
+                let text = spaced_glyph_run(&glyphs);
+                let trimmed = text.trim().trim_end_matches(|ch: char| {
+                    ch.is_ascii_digit()
+                        || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | ',' | ' ')
+                });
+                crate::translate::is_name_byline(trimmed)
+                    || crate::translate::whole_line_is_personal_name(trimmed)
+            })
+            .count();
+        let baseline_y = extraction.glyphs[line[0]].matrix[5];
+        let page = extraction.glyphs[line[0]].page_index;
+        let marked = extraction.glyphs.iter().any(|glyph| {
+            glyph.page_index == page
+                && affiliation_mark_glyph(glyph)
+                && glyph.matrix[5] > baseline_y + 1.0
+                && glyph.matrix[5] < baseline_y + glyph.font_size.max(1.0) * 1.4
+        });
+        if name_runs >= 2 && marked {
+            runs.extend(split);
+        } else {
+            runs.push(line);
+        }
+    }
+    for line in runs {
         let glyphs: Vec<&Glyph> = line
             .iter()
             .map(|&index| &extraction.glyphs[index])
@@ -22176,7 +22369,7 @@ fn hang_kept_author_marks(
         .iter()
         .filter(|glyph| {
             !glyph.invisible
-                && is_footnote_symbol(&glyph.unicode)
+                && (is_footnote_symbol(&glyph.unicode) || affiliation_mark_glyph(glyph))
                 && !succeeded.contains(&glyph.id)
                 && !claimed.contains(&glyph.id)
         })
@@ -28101,10 +28294,15 @@ fn close_column_holes_with(
         blocks.retain(|block| {
             block.kept_ids.iter().all(|id| {
                 extraction.glyph(*id).is_none_or(|glyph| {
-                    !matches!(
+                    let table_reason = matches!(
                         &glyph.disposition,
                         Disposition::KeptOriginal { reason } if reason == "table"
-                    )
+                    );
+                    // `--translate-tables` can keep a dimension cell as
+                    // `unchanged` or `formula`. That ink is still inside the
+                    // ruled grid, so a listing shift must not drop `3×3, 64`
+                    // onto the row below.
+                    !table_reason && !glyph_in_ruled_table(glyph, extraction)
                 })
             })
         });
@@ -30059,6 +30257,7 @@ fn display_formula_blocks(drawn: &[Drawn], extraction: &Extraction, page: u32) -
                 // out, it stayed while the fraction moved 9pt.
                 && (!glyph.unicode.trim().is_empty() || glyph.unmapped)
                 && away_from_text(glyph)
+                && !glyph_in_ruled_table(glyph, extraction)
         })
         .collect();
     pool.sort_by(|left, right| {
@@ -30339,6 +30538,37 @@ fn display_formula_blocks(drawn: &[Drawn], extraction: &Extraction, page: u32) -
             })
         })
         .collect()
+}
+
+/// A glyph between two wide horizontal rules is table ink, even when the
+/// keep reason is `unchanged` or `formula` rather than `table`.
+fn glyph_in_ruled_table(glyph: &Glyph, extraction: &Extraction) -> bool {
+    let x = glyph.matrix[4];
+    let y = glyph.matrix[5];
+    let mut above = f32::MAX;
+    let mut below = f32::MIN;
+    for region in &extraction.regions {
+        if region.page_index != glyph.page_index || region.kind != "path" {
+            continue;
+        }
+        let y0 = region.bbox[1].min(region.bbox[3]);
+        let y1 = region.bbox[1].max(region.bbox[3]);
+        if y1 - y0 >= 1.5 {
+            continue;
+        }
+        let x0 = region.bbox[0].min(region.bbox[2]);
+        let x1 = region.bbox[0].max(region.bbox[2]);
+        if x1 - x0 < 80.0 || x < x0 - 1.0 || x > x1 + 1.0 {
+            continue;
+        }
+        let rule_y = (y0 + y1) * 0.5;
+        if rule_y > y + 0.4 {
+            above = above.min(rule_y);
+        } else if rule_y < y - 0.4 {
+            below = below.max(rule_y);
+        }
+    }
+    above.is_finite() && below.is_finite() && above - below <= 160.0
 }
 
 fn listing_blocks(drawn: &[Drawn], extraction: &Extraction, page: u32) -> Vec<ColumnBlock> {
