@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A radical or subscript that already overlaps its base is not treated as a seated-hole collision, so a clean inline-math sentence stays translated. A restored minus power uses a hyphen the text face can draw. A formula echo before its hole is dropped, and a loose `−9` is seated on that `10`. A right-column algorithm line number is not joined onto the left-column sentence beside the gutter.
 - Apple Silicon SDK and wheel jobs run on `macos-15`. GitHub retired the `macos-14` runner, so those jobs never started.
 - SDK packaging and the CI shared-library smoke find the cdylib in Cargo's current build output. Cargo no longer writes that library to `release/deps`.
 - The Go binding links `librapidpdftrans.a` by path, so `go test` accepts the flag on toolchains that reject `-l:`.

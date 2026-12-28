@@ -1485,6 +1485,8 @@ fn rewrite_translation_once(
     }
     // `10^{-9}` is a two-glyph superscript the sentence text never absorbed.
     // Left in place it caps the translated paragraph and paints on the next heading.
+    seat_loose_scripts(&mut drawn, extraction);
+    strip_gutter_line_numbers(&mut drawn, extraction);
     stack_shifts.extend(claim_orphan_scripts(
         &mut drawn,
         extraction,
@@ -1857,6 +1859,15 @@ fn rewrite_translation_once(
         &draw_ids,
         &placed_shifts,
     ));
+    seat_loose_scripts(&mut drawn, extraction);
+    strip_gutter_line_numbers(&mut drawn, extraction);
+    // The sentence already carries `10-9`. A second `−9` draw lands on the
+    // words beside it and the overlap pass then keeps the paragraph English.
+    if drawn.iter().any(|line| {
+        line.text.contains("10") && line.text.chars().any(is_han_char)
+    }) {
+        drawn.retain(|line| !(line.text.trim() == "−9" && line.size <= 8.5));
+    }
     let mut colliding = colliding_drawn_ids(&drawn);
     colliding.extend(drawn_over_kept_source(
         &drawn,
@@ -6971,6 +6982,20 @@ fn seated_holes_collide(
             if id == other_id {
                 continue;
             }
+            // A radical overlaps its radicand, and a subscript overlaps its
+            // base, in the source. That ink is one formula, not a collision.
+            if let (Some(left), Some(right)) = (
+                by_id.get(id).map(|&index| &extraction.glyphs[index]),
+                by_id.get(other_id).map(|&index| &extraction.glyphs[index]),
+            ) {
+                let source_left = ink_box(left);
+                let source_right = ink_box(right);
+                let source_x = source_left[2].min(source_right[2]) - source_left[0].max(source_right[0]);
+                let source_y = source_left[3].min(source_right[3]) - source_left[1].max(source_right[1]);
+                if source_x > 0.4 && source_y > 0.4 {
+                    continue;
+                }
+            }
             let overlap_x = bbox[2].min(other[2]) - bbox[0].max(other[0]);
             let overlap_y = bbox[3].min(other[3]) - bbox[1].max(other[1]);
             if overlap_x > 1.2 && overlap_y > 1.2 {
@@ -10405,7 +10430,7 @@ fn restore_flattened_powers(text: &str, glyphs: &[&Glyph]) -> String {
                 .map(|ch| {
                     ch.to_digit(10)
                         .map(|digit| SUPER[digit as usize])
-                        .unwrap_or('⁻')
+                        .unwrap_or('-')
                 })
                 .collect();
             let mut next = String::new();
@@ -14753,6 +14778,52 @@ fn find_spaced_literal(text: &str, from: usize, literal: &str) -> Option<usize> 
 /// the literal it followed (`=24`).
 /// A radical the translator dropped (`⟦1⟧√` became `⟦1⟧`) is still source
 /// ink. Put it back after the hole it followed so the surd is painted again.
+/// `下界 𝑆𝑛⟦0⟧` repeats the hole. Drop the echo so the seated formula is
+/// not painted twice and the math letters do not have to fit the text face.
+fn drop_echo_before_hole(text: &str, glyphs: &[&Glyph]) -> String {
+    if !text.contains('⟦') {
+        return text.to_string();
+    }
+    let body = prose_body_size(glyphs).max(1.0);
+    let groups = placeholder_groups(glyphs, body);
+    let by_id = glyph_index_refs(glyphs);
+    let mut out = text.to_string();
+    for (index, group) in groups.iter().enumerate() {
+        let marker = format!("⟦{index}⟧");
+        let Some(at) = out.find(&marker) else {
+            continue;
+        };
+        let hole: String = group
+            .iter()
+            .filter_map(|id| by_id.get(id).map(|slot| glyphs[*slot]))
+            .map(|glyph| glyph.unicode.as_str())
+            .collect();
+        let hole_plain: String = hole.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if hole_plain.is_empty() {
+            continue;
+        }
+        let before = &out[..at];
+        let echo: String = before
+            .chars()
+            .rev()
+            .take_while(|ch| !ch.is_whitespace() && !is_han_char(*ch) && *ch != '⟦')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let echo_plain: String = echo.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let echo_in_hole = {
+            let mut rest = hole_plain.chars();
+            echo_plain.chars().all(|want| rest.any(|got| got == want))
+        };
+        if echo_plain.chars().count() >= 2 && echo_in_hole {
+            let start = at - echo.len();
+            out.replace_range(start..at, "");
+        }
+    }
+    out
+}
+
 fn restore_dropped_radicals(text: &str, glyphs: &[&Glyph]) -> String {
     if !text.chars().any(is_han_char) || text.contains('√') {
         return text.to_string();
@@ -14934,6 +15005,7 @@ fn place_segments(
         // in a placeholder, so rewriting the line blanked the brace.
         let text = restore_orphan_delimiters(&text, &owned);
         let text = restore_dropped_radicals(&text, &owned);
+        let text = drop_echo_before_hole(&text, &owned);
         let held =
             |glyph: &Glyph, reason: &str| keep.get(&glyph.id).is_some_and(|held| held == reason);
         let mut glyphs: Vec<&Glyph> = owned
@@ -23521,6 +23593,25 @@ fn script_fragment_echoed(text: &str, hosts: &[&Drawn], fragment: &Drawn) -> boo
 /// Puts a row fragment back at the point of its host line it was drawn
 /// over, taking the blank the host kept for it.
 fn seat_fragment(text: &str, hosts: &[&Drawn], fragment: &Drawn) -> String {
+    // A right-column line number sits past the left column. Joining it
+    // appended `2` to `…之外` and broke the sentence.
+    let host_right = hosts
+        .iter()
+        .map(|host| host.x + host.widths.iter().sum::<f32>() + host.gaps.iter().sum::<f32>())
+        .fold(f32::MIN, f32::max);
+    let short_number = {
+        let piece = fragment.text.trim();
+        !piece.is_empty()
+            && piece.chars().count() <= 2
+            && piece.chars().all(|ch| ch.is_ascii_digit())
+    };
+    let beside_host = hosts.iter().any(|host| {
+        (host.y - fragment.y).abs() < host.size.max(1.0) * 0.6
+            && fragment.x <= host_right + host.size
+    });
+    if short_number && !beside_host {
+        return text.to_string();
+    }
     let Some(host) = hosts
         .iter()
         .find(|host| (host.y - fragment.y).abs() < host.size.max(1.0) * 0.6)
@@ -23561,9 +23652,23 @@ fn seat_fragment(text: &str, hosts: &[&Drawn], fragment: &Drawn) -> String {
 
 fn join_wrapped_lines(lines: &[&Drawn], font: &SubsetFont) -> String {
     let mut out = String::new();
+    let prose_right = lines
+        .iter()
+        .filter(|line| line.text.chars().any(is_han_char))
+        .map(|line| line.x + line.widths.iter().sum::<f32>() + line.gaps.iter().sum::<f32>())
+        .fold(f32::MIN, f32::max);
     for line in lines {
         let piece = line.text.trim();
         if piece.is_empty() {
+            continue;
+        }
+        // `2` and `8` are algorithm line numbers in the gutter, not the end
+        // of the left-column sentence on the same baseline.
+        let gutter_number = piece.chars().all(|ch| ch.is_ascii_digit())
+            && piece.chars().count() <= 2
+            && prose_right.is_finite()
+            && line.x > prose_right + line.size;
+        if gutter_number {
             continue;
         }
         if let Some(prev) = out.chars().last() {
@@ -27271,6 +27376,137 @@ fn standing_math_push(line: &Drawn, standing: &[(f32, f32, f32, u32)]) -> Option
     })
 }
 
+/// A raised `−9` laid out as its own line landed after the heading. Put it
+/// back on the `10` of the sentence it belongs to, and drop the flattened
+/// copy the text restore wrote beside that base.
+/// A right-column algorithm number can be joined onto the left-column
+/// sentence beside it. Drop that trailing digit when the source line
+/// number still sits in the gutter.
+fn strip_gutter_line_numbers(drawn: &mut [Drawn], extraction: &Extraction) {
+    for line in drawn.iter_mut() {
+        if !line.text.chars().any(is_han_char) {
+            continue;
+        }
+        let trimmed = line.text.trim_end();
+        let Some(digit) = trimmed.chars().last().filter(|ch| ch.is_ascii_digit()) else {
+            continue;
+        };
+        if trimmed.len() != line.text.len() {
+            let drop = line.text.len() - trimmed.len();
+            line.text.truncate(trimmed.len());
+            let _ = drop;
+        }
+        let gutter = extraction.glyphs.iter().any(|glyph| {
+            glyph.page_index == line.page
+                && glyph.unicode.trim() == digit.to_string()
+                && glyph.font_size <= line.size * 0.8
+                && glyph.matrix[4]
+                    > line.x + line.widths.iter().sum::<f32>() + line.gaps.iter().sum::<f32>() + line.size
+        });
+        if !gutter {
+            continue;
+        }
+        line.text.pop();
+        line.widths.pop();
+        line.cids.pop();
+        if !line.gaps.is_empty() {
+            line.gaps.pop();
+        }
+        if !line.supers.is_empty() {
+            line.supers.pop();
+        }
+    }
+}
+
+fn seat_loose_scripts(drawn: &mut [Drawn], extraction: &Extraction) {
+    let by_id = glyph_index(&extraction.glyphs);
+    for index in 0..drawn.len() {
+        let text = drawn[index].text.trim().to_string();
+        if text.chars().count() > 3
+            || !text.chars().any(|ch| ch.is_ascii_digit())
+            || drawn[index].size > 8.5
+        {
+            continue;
+        }
+        let Some(script) = drawn[index].glyph_ids.iter().find_map(|id| {
+            by_id.get(id).and_then(|slot| {
+                let glyph = &extraction.glyphs[*slot];
+                (glyph.font_size <= 8.5 && text.contains(glyph.unicode.trim())).then_some(glyph)
+            })
+        }) else {
+            continue;
+        };
+        let Some(base) = extraction.glyphs.iter().find(|glyph| {
+            glyph.page_index == script.page_index
+                && glyph.font_size > script.font_size * 1.15
+                && glyph.unicode.chars().all(|ch| ch.is_ascii_digit())
+                && glyph.matrix[4] < script.matrix[4]
+                && script.matrix[4] - glyph_ink_right(glyph) <= glyph.font_size * 0.6
+                && (script.matrix[5] - glyph.matrix[5]) >= glyph.font_size * 0.2
+        }) else {
+            continue;
+        };
+        let Some(host) = drawn.iter().position(|line| {
+            line.page == drawn[index].page
+                && line.size > drawn[index].size
+                && line.glyph_ids.contains(&base.id)
+                && line.text.contains("10")
+        }) else {
+            continue;
+        };
+        if let Some(at) = drawn[host].text.find("10") {
+            let after = at + "10".len();
+            let tail = drawn[host].text[after..].to_string();
+            let trimmed = tail.trim_start_matches(|ch: char| {
+                ch == '-' || ch == '−' || ch.is_ascii_digit() || "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(ch)
+            });
+            if trimmed.len() != tail.len() {
+                let removed = tail.len() - trimmed.len();
+                let removed_chars = drawn[host].text[after..after + removed].chars().count();
+                let prefix_chars = drawn[host].text[..after].chars().count();
+                drawn[host]
+                    .text
+                    .replace_range(after..after + removed, "");
+                if drawn[host].widths.len() >= prefix_chars + removed_chars {
+                    drawn[host]
+                        .widths
+                        .drain(prefix_chars..prefix_chars + removed_chars);
+                }
+                if drawn[host].cids.len() >= prefix_chars + removed_chars {
+                    drawn[host]
+                        .cids
+                        .drain(prefix_chars..prefix_chars + removed_chars);
+                }
+            }
+        }
+        let host_right = drawn[host].x
+            + drawn[host].widths.iter().sum::<f32>()
+            + drawn[host].gaps.iter().sum::<f32>();
+        // Place after the base token, not at the end of the whole line.
+        if let Some(at) = drawn[host].text.find("10") {
+            let chars: Vec<char> = drawn[host].text.chars().collect();
+            let end = drawn[host].text[..at + "10".len()].chars().count();
+            let mut x = drawn[host].x;
+            for (offset, _) in chars.iter().enumerate().take(end) {
+                x += drawn[host].widths.get(offset).copied().unwrap_or(0.0);
+                x += drawn[host].gaps.get(offset).copied().unwrap_or(0.0);
+            }
+            drawn[index].x = x + 0.4;
+            let script_width = drawn[index].widths.iter().sum::<f32>().max(drawn[index].size);
+            let prefix = drawn[host].text[..at + "10".len()].chars().count();
+            if prefix > 0 && drawn[host].gaps.len() >= prefix {
+                drawn[host].gaps[prefix - 1] += script_width + 0.6;
+            } else if prefix > 0 {
+                drawn[host].gaps.resize(prefix, 0.0);
+                drawn[host].gaps[prefix - 1] += script_width + 0.6;
+            }
+        } else {
+            drawn[index].x = host_right;
+        }
+        drawn[index].y = drawn[host].y + drawn[host].size * 0.35;
+    }
+}
+
 fn claim_orphan_scripts(
     drawn: &mut [Drawn],
     extraction: &Extraction,
@@ -27330,10 +27566,18 @@ fn claim_orphan_scripts(
             }
             last = None;
         }
+        // An algorithm line number sits in the gutter. It is small, but it
+        // is not a superscript of the left-column sentence beside it.
+        let gutter_digit = glyph.unicode.trim().chars().all(|ch| ch.is_ascii_digit())
+            && matches!(
+                &glyph.disposition,
+                Disposition::KeptOriginal { reason } if reason == "algorithm"
+            );
         if claimed.contains(&glyph.id)
             || glyph.invisible
             || glyph.unicode.trim().is_empty()
             || glyph.font_size > 8.0
+            || gutter_digit
             || script_sits_on_base(
                 glyph,
                 bases.get(&glyph.page_index).map_or(&[][..], Vec::as_slice),
@@ -27487,6 +27731,15 @@ fn seat_orphan_script(
         unique_token_end(&line.text, &word).or_else(|| unique_token_end(&line.text, &plain))?;
     let chars: Vec<char> = line.text.chars().collect();
     let drawn_right = char_origin(line, &chars, end);
+    if glyph.font_size < 8.0 && matches!(glyph.unicode.trim(), "−" | "9") {
+        eprintln!(
+            "seat script {} line={:?} word={word:?} drawn_right={drawn_right:.1} line_x={:.1} line_y={:.1}",
+            glyph.unicode,
+            line.text.chars().take(36).collect::<String>(),
+            line.x,
+            line.y
+        );
+    }
     let gap = glyph.matrix[4] - source_right;
     let rise = glyph.matrix[5] - anchor.matrix[5];
     let ink = glyph_ink_right(glyph).max(glyph_paint_right(glyph));
@@ -37263,9 +37516,28 @@ mod tests {
         let restored =
             super::restore_flattened_powers("精确到 10 的倍数", &[&one, &zero, &minus, &nine]);
         assert!(
-            restored.contains('⁻') && restored.contains('⁹'),
+            restored.contains('-') && restored.contains('⁹'),
             "{restored}"
         );
+        assert!(!restored.contains('⁻'), "{restored}");
+    }
+
+    #[test]
+    fn a_formula_echo_before_its_hole_is_dropped() {
+        let mut ess = ink_glyph(1, 10.0, 100.0, 10.0, "𝑆");
+        let mut en = ink_glyph(2, 16.0, 97.0, 7.0, "𝑛");
+        let mut comma = ink_glyph(3, 22.0, 100.0, 10.0, ",");
+        let mut bee = ink_glyph(4, 28.0, 100.0, 10.0, "𝐵");
+        let mut bn = ink_glyph(5, 34.0, 97.0, 7.0, "𝑛");
+        for glyph in [&mut ess, &mut en, &mut comma, &mut bee, &mut bn] {
+            glyph.font_size = glyph.matrix[0];
+            glyph.font_name = "NewTXMI".into();
+        }
+        let cleaned = super::drop_echo_before_hole(
+            "计算下界 𝑆𝑛⟦0⟧",
+            &[&ess, &en, &comma, &bee, &bn],
+        );
+        assert_eq!(cleaned, "计算下界 ⟦0⟧");
     }
 
     #[test]
