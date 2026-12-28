@@ -1863,9 +1863,10 @@ fn rewrite_translation_once(
     strip_gutter_line_numbers(&mut drawn, extraction);
     // The sentence already carries `10-9`. A second `−9` draw lands on the
     // words beside it and the overlap pass then keeps the paragraph English.
-    if drawn.iter().any(|line| {
-        line.text.contains("10") && line.text.chars().any(is_han_char)
-    }) {
+    if drawn
+        .iter()
+        .any(|line| line.text.contains("10") && line.text.chars().any(is_han_char))
+    {
         drawn.retain(|line| !(line.text.trim() == "−9" && line.size <= 8.5));
     }
     let mut colliding = colliding_drawn_ids(&drawn);
@@ -6990,8 +6991,10 @@ fn seated_holes_collide(
             ) {
                 let source_left = ink_box(left);
                 let source_right = ink_box(right);
-                let source_x = source_left[2].min(source_right[2]) - source_left[0].max(source_right[0]);
-                let source_y = source_left[3].min(source_right[3]) - source_left[1].max(source_right[1]);
+                let source_x =
+                    source_left[2].min(source_right[2]) - source_left[0].max(source_right[0]);
+                let source_y =
+                    source_left[3].min(source_right[3]) - source_left[1].max(source_right[1]);
                 if source_x > 0.4 && source_y > 0.4 {
                     continue;
                 }
@@ -27401,7 +27404,10 @@ fn strip_gutter_line_numbers(drawn: &mut [Drawn], extraction: &Extraction) {
                 && glyph.unicode.trim() == digit.to_string()
                 && glyph.font_size <= line.size * 0.8
                 && glyph.matrix[4]
-                    > line.x + line.widths.iter().sum::<f32>() + line.gaps.iter().sum::<f32>() + line.size
+                    > line.x
+                        + line.widths.iter().sum::<f32>()
+                        + line.gaps.iter().sum::<f32>()
+                        + line.size
         });
         if !gutter {
             continue;
@@ -27464,9 +27470,7 @@ fn seat_loose_scripts(drawn: &mut [Drawn], extraction: &Extraction) {
                 let removed = tail.len() - trimmed.len();
                 let removed_chars = drawn[host].text[after..after + removed].chars().count();
                 let prefix_chars = drawn[host].text[..after].chars().count();
-                drawn[host]
-                    .text
-                    .replace_range(after..after + removed, "");
+                drawn[host].text.replace_range(after..after + removed, "");
                 if drawn[host].widths.len() >= prefix_chars + removed_chars {
                     drawn[host]
                         .widths
@@ -27492,7 +27496,11 @@ fn seat_loose_scripts(drawn: &mut [Drawn], extraction: &Extraction) {
                 x += drawn[host].gaps.get(offset).copied().unwrap_or(0.0);
             }
             drawn[index].x = x + 0.4;
-            let script_width = drawn[index].widths.iter().sum::<f32>().max(drawn[index].size);
+            let script_width = drawn[index]
+                .widths
+                .iter()
+                .sum::<f32>()
+                .max(drawn[index].size);
             let prefix = drawn[host].text[..at + "10".len()].chars().count();
             if prefix > 0 && drawn[host].gaps.len() >= prefix {
                 drawn[host].gaps[prefix - 1] += script_width + 0.6;
@@ -37533,10 +37541,8 @@ mod tests {
             glyph.font_size = glyph.matrix[0];
             glyph.font_name = "NewTXMI".into();
         }
-        let cleaned = super::drop_echo_before_hole(
-            "计算下界 𝑆𝑛⟦0⟧",
-            &[&ess, &en, &comma, &bee, &bn],
-        );
+        let cleaned =
+            super::drop_echo_before_hole("计算下界 𝑆𝑛⟦0⟧", &[&ess, &en, &comma, &bee, &bn]);
         assert_eq!(cleaned, "计算下界 ⟦0⟧");
     }
 
