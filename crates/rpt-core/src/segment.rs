@@ -2411,8 +2411,28 @@ fn assemble(
     // not translated.
     kept.extend(listing_glyphs(&lines));
     kept.extend(algorithm_glyphs(&lines));
+    // An algorithm float is set off by rules: a top rule, the caption, a
+    // rule under the caption, the body, and a bottom rule. Everything
+    // between the outer rules stays as drawn, caption and `Input` included.
+    let already_kept: crate::detmap::HashSet<u32> = kept.iter().map(|(id, _)| *id).collect();
+    let ruled = ruled_algorithm_glyphs(&lines, regions);
+    let ruled_algorithm: Vec<u32> = ruled
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !already_kept.contains(id))
+        .collect();
+    kept.extend(ruled);
     kept.extend(keep_low_prose_math(&lines));
-    let kept_ids: crate::detmap::HashSet<u32> = kept.iter().map(|(id, _)| *id).collect();
+    // Lines of a ruled algorithm float that were translated before stay in
+    // the flow until the paragraphs are stitched: the caption at the top of
+    // a column keeps the column bottom on the left from claiming the prose
+    // under the float. They leave before the segments are cut.
+    let ruled_algorithm: crate::detmap::HashSet<u32> = ruled_algorithm.into_iter().collect();
+    let kept_ids: crate::detmap::HashSet<u32> = kept
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !ruled_algorithm.contains(id))
+        .collect();
     if !kept_ids.is_empty() {
         lines.retain(|line| {
             line.glyphs
@@ -2431,7 +2451,24 @@ fn assemble(
         }
         lines.retain(|line| !line.glyphs.is_empty());
     }
-    let paragraphs = stitch_page_continuations(join_paragraphs(lines));
+    let mut paragraphs = stitch_page_continuations(join_paragraphs(lines));
+    if !ruled_algorithm.is_empty() {
+        for para in &mut paragraphs {
+            for line in para.iter_mut() {
+                if line
+                    .glyphs
+                    .iter()
+                    .any(|glyph| ruled_algorithm.contains(&glyph.id))
+                {
+                    line.glyphs
+                        .retain(|glyph| !ruled_algorithm.contains(&glyph.id));
+                    line.text = line_text(&line.glyphs);
+                }
+            }
+            para.retain(|line| !line.glyphs.is_empty());
+        }
+        paragraphs.retain(|para| !para.is_empty());
+    }
     let mut segments = Vec::new();
     for para in paragraphs {
         let page = para[0].page;
@@ -4928,6 +4965,148 @@ fn algorithm_glyphs(lines: &[VisualLine<'_>]) -> Vec<(u32, String)> {
                     eprintln!("ALG p{} {}", line.page, line.text);
                 }
                 out.extend(line.glyphs.iter().map(|g| (g.id, "algorithm".to_string())));
+            }
+        }
+    }
+    out
+}
+
+/// `Algorithm 2: …` or `Procedure 1 …` heads an algorithm float.
+fn algorithm_caption(text: &str) -> bool {
+    let text = text.trim_start();
+    for word in ["Algorithm", "ALGORITHM", "Procedure", "PROCEDURE"] {
+        let Some(rest) = text.strip_prefix(word) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let label = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '.')
+            .count();
+        if label == 0 || !rest[..label].chars().any(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let after = &rest[label..];
+        // `Algorithm 1: Title`, `Algorithm 1. Title`, `Algorithm 2 Title`.
+        if after.is_empty()
+            || after.starts_with(char::is_whitespace)
+            || after.starts_with([':', '.'])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// A ruled algorithm float stays glyph for glyph, from its caption down to
+/// its bottom rule. The body detector reads numbered steps, so a caption,
+/// an `Input :` label set apart from its text, a step that opens on a
+/// capital (`1 Initialize:`) and the lines after the last lowercase step
+/// (`8 return …`) were left to the translator.
+fn ruled_algorithm_glyphs(
+    lines: &[VisualLine<'_>],
+    regions: &[PaintedRegion],
+) -> Vec<(u32, String)> {
+    let mut rules: Vec<&PaintedRegion> = regions
+        .iter()
+        .filter(|region| {
+            region.kind == "path"
+                && (region.bbox[3] - region.bbox[1]).abs() < 1.5
+                && region.bbox[2] - region.bbox[0] >= 80.0
+        })
+        .collect();
+    rules.sort_by(|a, b| {
+        a.page_index
+            .cmp(&b.page_index)
+            .then(b.bbox[1].total_cmp(&a.bbox[1]))
+    });
+    let same_span = |a: &PaintedRegion, b: &PaintedRegion| {
+        a.page_index == b.page_index
+            && (a.bbox[0] - b.bbox[0]).abs() <= 2.0
+            && (a.bbox[2] - b.bbox[2]).abs() <= 2.0
+    };
+    let mut out = Vec::new();
+    for (index, top) in rules.iter().enumerate() {
+        // The rule under the caption is the next rule of the same span.
+        let Some(under) = rules[index + 1..]
+            .iter()
+            .find(|rule| rule.page_index == top.page_index && same_span(top, rule))
+        else {
+            continue;
+        };
+        let (top_y, under_y) = (top.bbox[1], under.bbox[1]);
+        if top_y - under_y > 80.0 {
+            continue;
+        }
+        let left = top.bbox[0].min(under.bbox[0]);
+        let right = top.bbox[2].max(under.bbox[2]);
+        let in_band = |line: &VisualLine<'_>, hi: f32, lo: f32| {
+            line.page == top.page_index
+                && line.y < hi
+                && line.y > lo
+                && line.left >= left - 2.0
+                && line.right <= right + 2.0
+        };
+        let captioned = lines
+            .iter()
+            .any(|line| in_band(line, top_y, under_y) && algorithm_caption(&line.text));
+        if !captioned {
+            continue;
+        }
+        // The bottom rule is the next rule of the same span under the body.
+        let Some(bottom) = rules
+            .iter()
+            .filter(|rule| same_span(top, rule) && rule.bbox[1] < under_y - 1.0)
+            .max_by(|a, b| a.bbox[1].total_cmp(&b.bbox[1]))
+        else {
+            continue;
+        };
+        let bottom_y = bottom.bbox[1];
+        // Another caption between the rules means this is not one float.
+        let body: Vec<&VisualLine<'_>> = lines
+            .iter()
+            .filter(|line| in_band(line, under_y, bottom_y))
+            .collect();
+        if body.is_empty()
+            || body
+                .iter()
+                .any(|line| algorithm_caption(&line.text) && line.text.trim_end().ends_with(':'))
+        {
+            continue;
+        }
+        let steps = body
+            .iter()
+            .filter(|line| algorithm_step(&line.text).is_some())
+            .count();
+        let keyed = body
+            .iter()
+            .any(|line| matches!(algorithm_step(&line.text), Some(AlgorithmLine::Key)));
+        let numbered = body.iter().any(|line| {
+            line.text
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_digit())
+        });
+        if steps == 0 && !keyed && !numbered {
+            continue;
+        }
+        for line in lines {
+            if line.page != top.page_index || line.y >= top_y || line.y <= bottom_y {
+                continue;
+            }
+            // Keep the glyphs inside the rules; a line that runs across the
+            // column gutter keeps its glyphs on the other side.
+            for glyph in &line.glyphs {
+                let center = (glyph.bbox[0] + glyph.bbox[2]) * 0.5;
+                let mid = (glyph.bbox[1] + glyph.bbox[3]) * 0.5;
+                if center >= left - 2.0
+                    && center <= right + 2.0
+                    && mid < top_y + 1.0
+                    && mid > bottom_y - 1.0
+                {
+                    out.push((glyph.id, "algorithm".to_string()));
+                }
             }
         }
     }
@@ -10535,6 +10714,125 @@ mod tests {
                 .filter(|text| text.contains("ordinary body"))
                 .count(),
             2,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn a_ruled_algorithm_float_stays_original_caption_included() {
+        let body =
+            "This sentence is long enough to count as ordinary body text in the column today.";
+        let glyphs = vec![
+            wide(0, 72.0, 740.0, body, 200.0, 10.0),
+            wide(
+                1,
+                72.0,
+                90.0,
+                "The paragraph ends here and continues with",
+                200.0,
+                10.0,
+            ),
+            wide(
+                2,
+                320.0,
+                712.0,
+                "Algorithm 2: Synthetic conversational data",
+                200.0,
+                10.0,
+            ),
+            wide(
+                3,
+                320.0,
+                700.0,
+                "generation from selected seed items.",
+                170.0,
+                10.0,
+            ),
+            wide(
+                4,
+                330.0,
+                680.0,
+                "Input : Selected samples and a teacher model",
+                190.0,
+                10.0,
+            ),
+            wide(
+                5,
+                330.0,
+                668.0,
+                "Output: Synthetic dataset of queries",
+                170.0,
+                10.0,
+            ),
+            wide(
+                6,
+                320.0,
+                650.0,
+                "1 Initialize: the dataset is empty",
+                160.0,
+                10.0,
+            ),
+            wide(
+                7,
+                320.0,
+                638.0,
+                "2 foreach sample in the selection do",
+                170.0,
+                10.0,
+            ),
+            wide(8, 320.0, 626.0, "3 end for", 50.0, 10.0),
+            wide(9, 320.0, 614.0, "4 return the dataset", 100.0, 10.0),
+            wide(
+                10,
+                320.0,
+                590.0,
+                "a teacher model writes the queries for each",
+                200.0,
+                10.0,
+            ),
+            wide(11, 320.0, 578.0, body, 200.0, 10.0),
+        ];
+        let rule = |y: f32| PaintedRegion {
+            page_index: 0,
+            bbox: [312.0, y, 530.0, y],
+            kind: "path".into(),
+        };
+        let regions = vec![rule(724.0), rule(692.0), rule(604.0)];
+        let seg = segment_placed(&glyphs, &SegmentFlags::default(), &regions, &[]);
+        let texts: Vec<_> = seg.segments.iter().map(|item| item.text.as_str()).collect();
+        for word in [
+            "Algorithm 2",
+            "Input",
+            "Output",
+            "Initialize",
+            "foreach",
+            "return the",
+        ] {
+            assert!(
+                texts.iter().all(|text| !text.contains(word)),
+                "{word} of the algorithm float was translated: {texts:?}"
+            );
+        }
+        let kept: Vec<_> = seg
+            .kept
+            .iter()
+            .filter(|(_, reason)| reason == "algorithm")
+            .map(|(id, _)| *id)
+            .collect();
+        for id in 2..=9 {
+            assert!(kept.contains(&id), "glyph {id} not kept: {:?}", seg.kept);
+        }
+        assert!(!kept.contains(&10) && !kept.contains(&1), "{kept:?}");
+        // The caption still heads the right column, so the left column's
+        // last line does not claim the prose under the float.
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("The paragraph ends here")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.starts_with("a teacher model")),
             "{texts:?}"
         );
     }
