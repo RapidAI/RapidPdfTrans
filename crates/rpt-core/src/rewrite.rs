@@ -21463,10 +21463,62 @@ fn adopt_unchanged_body_lines(
             lines.push(vec![index]);
         }
     }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
     for mut line in lines {
         line.sort_by(|&left, &right| {
             extraction.glyphs[left].matrix[4].total_cmp(&extraction.glyphs[right].matrix[4])
         });
+        // Several author names share one baseline. Joining them redraws
+        // `John Yang Alexander Wettig` as one run, and the marks after Yang
+        // stay on the source x while the next name slides onto them.
+        let mut run: Vec<usize> = Vec::new();
+        let mut split: Vec<Vec<usize>> = Vec::new();
+        for index in &line {
+            if let Some(&prev) = run.last() {
+                let left = &extraction.glyphs[prev];
+                let right = &extraction.glyphs[*index];
+                let size = left.font_size.max(right.font_size).max(1.0);
+                let gap = right.matrix[4] - left.bbox[2].max(left.matrix[4]);
+                if gap > size * 0.9 {
+                    split.push(std::mem::take(&mut run));
+                }
+            }
+            run.push(*index);
+        }
+        if !run.is_empty() {
+            split.push(run);
+        }
+        let name_runs = split
+            .iter()
+            .filter(|piece| {
+                let glyphs: Vec<&Glyph> = piece
+                    .iter()
+                    .map(|&index| &extraction.glyphs[index])
+                    .collect();
+                let text = spaced_glyph_run(&glyphs);
+                let trimmed = text.trim().trim_end_matches(|ch: char| {
+                    ch.is_ascii_digit()
+                        || matches!(ch, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | ',' | ' ')
+                });
+                crate::translate::is_name_byline(trimmed)
+                    || crate::translate::whole_line_is_personal_name(trimmed)
+            })
+            .count();
+        let baseline_y = extraction.glyphs[line[0]].matrix[5];
+        let page = extraction.glyphs[line[0]].page_index;
+        let marked = extraction.glyphs.iter().any(|glyph| {
+            glyph.page_index == page
+                && affiliation_mark_glyph(glyph)
+                && glyph.matrix[5] > baseline_y + 1.0
+                && glyph.matrix[5] < baseline_y + glyph.font_size.max(1.0) * 1.4
+        });
+        if name_runs >= 2 && marked {
+            runs.extend(split);
+        } else {
+            runs.push(line);
+        }
+    }
+    for line in runs {
         let glyphs: Vec<&Glyph> = line
             .iter()
             .map(|&index| &extraction.glyphs[index])
@@ -46616,6 +46668,117 @@ q\n1 0 0 1 501.7 120.182 cm\n[]0 d 0 J 0.398 w 0 0 m 0 6.725 l S\nQ\n";
             drawn.iter().map(|line| &line.text).collect::<Vec<_>>()
         );
         assert!(keep.contains_key(&1));
+    }
+
+    fn redraw_author_line(names: [&str; 2], marked: bool, gap: f32) -> Vec<Drawn> {
+        let mut glyphs = Vec::new();
+        let mut keep = HashMap::default();
+        let mut id = 20u32;
+        let mut x = 40.0;
+        for (n, name) in names.iter().enumerate() {
+            if n > 0 {
+                x += gap;
+            }
+            for ch in name.chars() {
+                if ch == ' ' {
+                    x += 2.0;
+                } else {
+                    let mut g = spanned(
+                        ink_glyph(id, x, 500.0, 5.0, &ch.to_string()),
+                        id as usize * 2,
+                        id as usize * 2 + 1,
+                    );
+                    g.bbox = [x, 499.0, x + 5.0, 504.0];
+                    g.advance = [5.0, 0.0];
+                    glyphs.push(g);
+                    keep.insert(id, "unchanged".into());
+                    id += 1;
+                    x += 5.0;
+                }
+            }
+            if marked {
+                let mut mark = spanned(
+                    ink_glyph(id, x, 502.0, 3.5, "1"),
+                    id as usize * 2,
+                    id as usize * 2 + 1,
+                );
+                mark.disposition = Disposition::KeptOriginal {
+                    reason: "affiliation".into(),
+                };
+                glyphs.push(mark);
+                id += 1;
+            }
+        }
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: vec![crate::glyph::PageInfo {
+                index: 0,
+                object_id: "1 0".into(),
+                media_box: [0.0, 0.0, 612.0, 792.0],
+                rotate: 0,
+            }],
+            glyphs,
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let font = uniform_font(&format!("{}{}1 中", names[0], names[1]));
+        let by_id = glyph_index(&extraction.glyphs);
+        let owners = operator_owners(&extraction.glyphs);
+        let mut drawn = vec![Drawn {
+            page: 0,
+            x: 108.0,
+            y: 700.0,
+            size: 11.0,
+            color: Color::black(),
+            cids: cids_of("中", &font),
+            resource: "RPT".into(),
+            skew: 0.0,
+            widths: char_widths("中", 11.0, &font),
+            gaps: Vec::new(),
+            text: "中".into(),
+            supers: Vec::new(),
+            sup_scale: 1.0,
+            sup_rise: 0.0,
+            glyph_ids: vec![9],
+        }];
+        let mut succeeded = HashSet::default();
+        super::adopt_unchanged_body_lines(
+            &mut drawn,
+            &mut succeeded,
+            &mut keep,
+            &extraction,
+            &by_id,
+            &[("RPT".into(), font)],
+            &owners,
+        );
+        drawn.remove(0);
+        drawn
+    }
+
+    #[test]
+    fn marked_authors_on_one_baseline_keep_their_source_positions() {
+        let names = ["Karthik Narasimhan", "Alexander Wettig"];
+        let drawn = redraw_author_line(names, true, 25.0);
+        assert_eq!(
+            drawn
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        let second_x = 40.0 + 17.0 * 5.0 + 2.0 + 25.0;
+        assert!((drawn[0].x - 40.0).abs() < 0.6, "{:.1}", drawn[0].x);
+        assert!((drawn[1].x - second_x).abs() < 0.6, "{:.1}", drawn[1].x);
+
+        // Without affiliation marks the existing joined-line behavior remains.
+        let unmarked = redraw_author_line(names, false, 25.0);
+        assert_eq!(unmarked.len(), 1);
+        assert_eq!(unmarked[0].text, "Karthik Narasimhan Alexander Wettig");
+
+        // Gap-separated text that is not a pair of personal names stays joined.
+        let other = redraw_author_line(["benchmark accuracy", "evaluation results"], true, 25.0);
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].text, "benchmark accuracy evaluation results");
     }
 
     #[test]
