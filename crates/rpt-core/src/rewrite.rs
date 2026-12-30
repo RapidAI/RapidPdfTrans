@@ -20834,6 +20834,74 @@ fn cell_cannot_fit(lines: &[Drawn], glyphs: &[&Glyph], extraction: &Extraction) 
             prev_right = prev_right.max(g_right);
         }
     }
+    // The other column's paragraph can share this baseline. Its nearest run
+    // is a full line, not the next cell. A table cell stays the neighbor
+    // even when that cell's text is wide, because the run starts at the
+    // nearest glyph and a body line is the wide one.
+    let nearest_run_width = |from_right: bool| {
+        let mut glyphs: Vec<&Glyph> = extraction
+            .glyphs
+            .iter()
+            .filter(|glyph| {
+                glyph.page_index == first.page_index
+                    && !own.contains(&glyph.id)
+                    && !glyph.invisible
+                    && glyph.unicode.chars().any(char::is_alphanumeric)
+                    && (glyph.matrix[5] - base).abs() <= size * 0.3
+                    && if from_right {
+                        glyph.bbox[0].min(glyph.bbox[2]) >= right - 0.5
+                    } else {
+                        glyph.bbox[0].max(glyph.bbox[2]) <= left + 0.5
+                    }
+            })
+            .collect();
+        glyphs.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+        if glyphs.is_empty() {
+            return 0.0;
+        }
+        let start = if from_right { 0 } else { glyphs.len() - 1 };
+        let mut run_left = glyphs[start].bbox[0].min(glyphs[start].bbox[2]);
+        let mut run_right = glyphs[start].bbox[0].max(glyphs[start].bbox[2]);
+        if from_right {
+            for glyph in glyphs.iter().skip(1) {
+                let g_left = glyph.bbox[0].min(glyph.bbox[2]);
+                if g_left - run_right > size * 1.2 {
+                    break;
+                }
+                run_right = run_right.max(glyph.bbox[0].max(glyph.bbox[2]));
+            }
+        } else {
+            for glyph in glyphs.iter().rev().skip(1) {
+                let g_right = glyph.bbox[0].max(glyph.bbox[2]);
+                if run_left - g_right > size * 1.2 {
+                    break;
+                }
+                run_left = run_left.min(glyph.bbox[0].min(glyph.bbox[2]));
+            }
+        }
+        run_right - run_left
+    };
+    // Only a numbered section heading (`2.1 One matrix per task`) is released
+    // this way. A title-case sentence opener split into single words would be
+    // painted back word by word at the English positions.
+    let mut ordered = inked.clone();
+    ordered.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    let own_text: String = ordered.iter().map(|glyph| glyph.unicode.as_str()).collect();
+    let numbered_heading = {
+        let text = own_text.trim();
+        let digits = text.chars().take_while(|ch| ch.is_ascii_digit()).count();
+        let rest = &text[digits..];
+        digits > 0
+            && rest.starts_with('.')
+            && rest[1..].starts_with(|ch: char| ch.is_ascii_digit() || ch == ' ')
+            && text[digits + 1..].contains(|ch: char| ch.is_ascii_alphabetic())
+    };
+    if nearest_run_width(false) > size * 12.0 && numbered_heading {
+        prev_right = f32::MIN;
+    }
+    if nearest_run_width(true) > size * 12.0 && numbered_heading {
+        next_left = f32::MAX;
+    }
     // Cells are apart by more than a word space. A word or symbol right
     // against the label is the same sentence, not the next cell.
     let gap_next = next_left - right;
