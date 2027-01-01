@@ -2409,6 +2409,8 @@ fn assemble(
     // A listing is a monospace line. Inline code shares its line with the
     // sentence, so those words stay in the paragraph. The listing itself is
     // not translated.
+    // Drawings and framed abstracts must not swallow the headings above body prose.
+    release_prose_section_headings(&lines, &mut kept, regions, pages);
     kept.extend(listing_glyphs(&lines));
     kept.extend(algorithm_glyphs(&lines));
     // An algorithm float is set off by rules: a top rule, the caption, a
@@ -3652,6 +3654,330 @@ fn release_hyphen_continuations(lines: &[VisualLine<'_>], kept: &mut Vec<(u32, S
     }
     if !release.is_empty() {
         kept.retain(|(id, _)| !release.contains(id));
+    }
+}
+
+/// Whole document-section titles, which must not be mistaken for bylines.
+/// References and bibliography headings are deliberately not included.
+pub(crate) fn standard_section_title(text: &str) -> bool {
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let normalized = normalized.strip_suffix(':').unwrap_or(&normalized);
+    matches!(
+        normalized,
+        "abstract"
+            | "introduction"
+            | "related work"
+            | "related works"
+            | "background"
+            | "background and related work"
+            | "related work and background"
+            | "prior work"
+            | "methodology"
+            | "methods"
+            | "method"
+            | "approach"
+            | "proposed method"
+            | "proposed approach"
+            | "experiments"
+            | "experimental setup"
+            | "experimental settings"
+            | "experimental results"
+            | "experiments and results"
+            | "results"
+            | "results and discussion"
+            | "discussion"
+            | "analysis"
+            | "evaluation"
+            | "ablation study"
+            | "ablation studies"
+            | "conclusion"
+            | "conclusions"
+            | "conclusion and future work"
+            | "conclusions and future work"
+            | "conclusion and discussion"
+            | "limitations"
+            | "limitations and future work"
+            | "future work"
+            | "acknowledgments"
+            | "acknowledgements"
+            | "appendix"
+            | "appendices"
+            | "supplementary material"
+            | "preliminaries"
+            | "overview"
+            | "motivation"
+    )
+}
+
+/// The title part of a standalone standard or numbered section heading.
+fn prose_section_title(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.chars().count() > 120
+        || text.split_whitespace().count() > 16
+        || text.ends_with(['.', ',', ';', '?', '!', '='])
+        || text.contains(['=', '+', '⟦', '⟧', '{', '}', '\\', '_'])
+    {
+        return None;
+    }
+    if standard_section_title(text) {
+        return Some(text);
+    }
+    let title = if let Some((_, rest)) = section_heading_index(text) {
+        rest
+    } else {
+        let (index, rest) = text.split_once(char::is_whitespace)?;
+        let index = index.strip_suffix('.')?;
+        if index.is_empty()
+            || !((index.len() <= 5 && index.chars().all(|c| matches!(c, 'I' | 'V' | 'X')))
+                || (index.len() == 1 && index.chars().all(|c| c.is_ascii_uppercase())))
+        {
+            return None;
+        }
+        rest.trim()
+    };
+    let lower = title.trim_end_matches(':').to_lowercase();
+    if matches!(lower.as_str(), "references" | "bibliography" | "reference")
+        || !title.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        || title.chars().filter(|c| c.is_ascii_alphabetic()).count() < 4
+        || caption_kind(text).is_some()
+        || algorithm_caption(text)
+    {
+        return None;
+    }
+    Some(title)
+}
+
+fn heading_emphasized(line: &VisualLine<'_>) -> bool {
+    let ink: Vec<_> = line
+        .glyphs
+        .iter()
+        .filter(|g| g.unicode.chars().any(char::is_alphabetic))
+        .collect();
+    !ink.is_empty()
+        && ink
+            .iter()
+            .filter(|g| run_face(&g.font_name) == Some(RunFace::Bold) || bold_face(&g.font_name))
+            .count()
+            * 4
+            >= ink.len() * 3
+}
+
+fn heading_is_prose(line: &VisualLine<'_>) -> bool {
+    let text = line.text.trim();
+    let lower: usize = text.chars().filter(|c| c.is_ascii_lowercase()).count();
+    let words = text.split_whitespace().count();
+    is_body_shape(line)
+        && lower >= 24
+        && words >= 6
+        && !line.toc
+        && caption_kind(text).is_none()
+        && !mono_face(&line.font)
+        && !text.starts_with('[')
+        && !algorithm_caption(text)
+        && prose_section_title(text).is_none()
+}
+
+/// A boxed abstract, or a drawing whose bounds extend beyond the drawing,
+/// can classify a real section heading as figure text. Release only an
+/// emphasized, standalone heading that introduces translatable body prose.
+fn release_prose_section_headings(
+    lines: &[VisualLine<'_>],
+    kept: &mut Vec<(u32, String)>,
+    regions: &[PaintedRegion],
+    pages: &[PageInfo],
+) {
+    let mut reasons: crate::detmap::HashMap<u32, Vec<&str>> = crate::detmap::HashMap::default();
+    for (id, reason) in kept.iter() {
+        reasons.entry(*id).or_default().push(reason.as_str());
+    }
+    let candidates: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            prose_section_title(&line.text).is_some()
+                && line
+                    .glyphs
+                    .iter()
+                    .any(|g| reasons.get(&g.id).is_some_and(|r| r.contains(&"figure")))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let protected: crate::detmap::HashSet<u32> = listing_glyphs(lines)
+        .into_iter()
+        .chain(algorithm_glyphs(lines))
+        .chain(ruled_algorithm_glyphs(lines, regions))
+        .map(|(id, _)| id)
+        .collect();
+    let unkept = |line: &VisualLine<'_>| {
+        let ink: Vec<_> = line
+            .glyphs
+            .iter()
+            .filter(|g| !g.unicode.trim().is_empty())
+            .collect();
+        !ink.is_empty()
+            && ink
+                .iter()
+                .all(|g| !reasons.contains_key(&g.id) && !protected.contains(&g.id))
+    };
+    let on_image = |line: &VisualLine<'_>| {
+        regions.iter().any(|r| {
+            // A clipped image can retain an unclipped box covering most of
+            // the page, including ordinary body text below the actual image.
+            let page_sized = pages
+                .iter()
+                .find(|p| p.index == line.page)
+                .is_some_and(|p| {
+                    let width = p.media_box[2] - p.media_box[0];
+                    let height = p.media_box[3] - p.media_box[1];
+                    width > 0.0
+                        && height > 0.0
+                        && r.bbox[2] - r.bbox[0] >= width * 0.95
+                        && r.bbox[3] - r.bbox[1] >= height * 0.60
+                });
+            r.page_index == line.page
+                && r.kind == "image"
+                && !page_sized
+                && line.glyphs.iter().any(|g| {
+                    let x = (g.bbox[0] + g.bbox[2]) * 0.5;
+                    let y = (g.bbox[1] + g.bbox[3]) * 0.5;
+                    x >= r.bbox[0] && x <= r.bbox[2] && y >= r.bbox[1] && y <= r.bbox[3]
+                })
+        })
+    };
+    let next_below = |line: &VisualLine<'_>| -> Option<&VisualLine<'_>> {
+        lines
+            .iter()
+            .filter(|other| {
+                other.page == line.page
+                    && other.y < line.y - line.size * 0.5
+                    && !other.text.trim().is_empty()
+                    && (span_overlaps(line.left, line.right, other)
+                        || (other.left - line.left).abs() <= line.size * 2.0
+                        || (other.right - other.left >= 160.0
+                            && line.left >= other.left - 2.0
+                            && line.right <= other.right + 2.0)
+                        || (other.left < line.right
+                            && other.right > line.left
+                            && prose_section_title(&other.text).is_some()))
+                    && other.left <= line.right + line.size
+                    && other.right >= line.left - line.size
+            })
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+    };
+    let mut release = crate::detmap::HashSet::default();
+    for index in candidates {
+        let line = &lines[index];
+        if line.toc
+            || line.glyphs.is_empty()
+            || is_running_header(&line.text)
+            || is_footer_line(&line.text)
+            || line.glyphs.iter().any(|g| {
+                protected.contains(&g.id)
+                    || mono_face(&g.font_name)
+                    || math_font_glyph(g)
+                    || g.invisible
+                    || g.clipped
+                    || reasons
+                        .get(&g.id)
+                        .is_some_and(|r| r.iter().any(|reason| *reason != "figure"))
+            })
+            || on_image(line)
+            || under_table_caption(line, lines)
+        {
+            continue;
+        }
+        if let Some(page) = pages.iter().find(|p| p.index == line.page) {
+            let height = page.media_box[3] - page.media_box[1];
+            if height > 0.0
+                && (line.y > page.media_box[3] - height * 0.07
+                    || line.y < page.media_box[1] + height * 0.07)
+            {
+                continue;
+            }
+        }
+        // A title repeated at the same height on another page is a running head.
+        let repeated = lines.iter().any(|other| {
+            other.page != line.page
+                && (other.y - line.y).abs() <= 3.0
+                && other.text.trim().eq_ignore_ascii_case(line.text.trim())
+        });
+        if repeated {
+            continue;
+        }
+        // Adjacent cells share a baseline. Text in a separate column is farther away.
+        let adjacent = lines.iter().enumerate().any(|(i, other)| {
+            if i == index || other.page != line.page || other.text.trim().is_empty() {
+                return false;
+            }
+            if (other.y - line.y).abs() > line.size.max(other.size) * 0.4 {
+                return false;
+            }
+            let gap = (other.left - line.right).max(line.left - other.right);
+            gap < line.size * 6.0
+        });
+        if adjacent {
+            continue;
+        }
+
+        let mut current = line;
+        let mut body = None;
+        for _ in 0..3 {
+            let Some(next) = next_below(current) else {
+                break;
+            };
+            let distance = current.y - next.y;
+            if distance > current.size.max(next.size) * 3.5 {
+                break;
+            }
+            if heading_is_prose(next) {
+                body = Some(next);
+                break;
+            }
+            if prose_section_title(&next.text).is_some()
+                && (heading_emphasized(next) || next.size > current.size * 0.8)
+                && !next.toc
+            {
+                current = next;
+                continue;
+            }
+            break;
+        }
+        let Some(body) = body else {
+            continue;
+        };
+        let aligned = (line.left - body.left).abs() <= body.size * 3.0
+            || (line.left >= body.left - 2.0 && line.right <= body.right + 2.0);
+        let distinct = (heading_emphasized(line) && !heading_emphasized(body))
+            || line.size >= body.size * 1.08;
+        if !aligned || !distinct || line.size < body.size * 0.98 || !unkept(body) || on_image(body)
+        {
+            continue;
+        }
+        // Require a second prose line, or one complete sentence, so a short
+        // diagram annotation does not turn its label into a section heading.
+        let continues = next_below(body).is_some_and(|next| {
+            heading_is_prose(next)
+                && unkept(next)
+                && body.y - next.y <= body.size * 1.8
+                && same_font_family(&body.font, &next.font)
+        });
+        let sentence = body.text.trim_end().ends_with(['.', '?', '!']);
+        if !continues && !sentence {
+            continue;
+        }
+        for glyph in &line.glyphs {
+            release.insert(glyph.id);
+        }
+    }
+    if !release.is_empty() {
+        kept.retain(|(id, reason)| !(reason == "figure" && release.contains(id)));
     }
 }
 
@@ -14665,6 +14991,199 @@ mod tests {
             line_in_figure(&line, &[drawing], "Nimbus"),
             "a short label above a real drawing was translated"
         );
+    }
+
+    fn heading_test_lines() -> Vec<Glyph> {
+        let mut heading = wide(0, 180.0, 600.0, "Abstract", 80.0, 12.0);
+        heading.font_name = "NimbusRomNo9L-Medi".into();
+        let mut first = wide(
+            1,
+            72.0,
+            578.0,
+            "We introduce a method that improves the quality of translated documents",
+            420.0,
+            10.0,
+        );
+        first.font_name = "NimbusRomNo9L-Regu".into();
+        let mut second = wide(
+            2,
+            72.0,
+            565.0,
+            "and preserves the original layout while keeping figures and tables unchanged.",
+            420.0,
+            10.0,
+        );
+        second.font_name = "NimbusRomNo9L-Regu".into();
+        vec![heading, first, second]
+    }
+
+    fn heading_test_pages() -> Vec<PageInfo> {
+        (0..2)
+            .map(|index| PageInfo {
+                index,
+                object_id: String::new(),
+                media_box: [0.0, 0.0, 612.0, 792.0],
+                rotate: 0,
+            })
+            .collect()
+    }
+
+    fn released_heading_test(
+        glyphs: &[Glyph],
+        reason: &str,
+        regions: &[PaintedRegion],
+    ) -> Vec<(u32, String)> {
+        let lines: Vec<_> = glyphs.iter().map(|g| visual_line(vec![g])).collect();
+        let mut kept = vec![(0, reason.to_string())];
+        release_prose_section_headings(&lines, &mut kept, regions, &heading_test_pages());
+        kept
+    }
+
+    #[test]
+    fn standard_and_numbered_headings_above_prose_enter_translation() {
+        for title in [
+            "Abstract",
+            "ABSTRACT",
+            "Related Work",
+            "1 Introduction",
+            "3. METHODOLOGY",
+            "2.1. Training-Free GUI Grounding",
+            "II. EXPERIMENTAL EVALUATION",
+        ] {
+            let mut glyphs = heading_test_lines();
+            glyphs[0].unicode = title.into();
+            assert!(
+                released_heading_test(&glyphs, "figure", &[]).is_empty(),
+                "{title} remained a figure label"
+            );
+        }
+
+        let mut glyphs = heading_test_lines();
+        let mut child = wide(3, 72.0, 600.0, "2.1. Adaptive Inference", 130.0, 12.0);
+        child.font_name = "NimbusRomNo9L-Medi".into();
+        glyphs[0].unicode = "2. RELATED WORK".into();
+        glyphs[0].bbox[1] += 24.0;
+        glyphs[0].bbox[3] += 24.0;
+        glyphs[0].matrix[5] += 24.0;
+        glyphs.push(child);
+        assert!(released_heading_test(&glyphs, "figure", &[]).is_empty());
+
+        let glyphs = heading_test_lines();
+        let frame = [box_region(60.0, 550.0, 510.0, 620.0)];
+        let pages = heading_test_pages();
+        let seg = segment_placed(&glyphs, &SegmentFlags::default(), &frame, &pages);
+        let texts: Vec<_> = seg.segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(texts.contains(&"Abstract"), "{texts:?}");
+    }
+
+    #[test]
+    fn heading_release_preserves_figures_tables_code_and_running_heads() {
+        let glyphs = heading_test_lines();
+        for reason in [
+            "table",
+            "reference",
+            "code",
+            "formula",
+            "algorithm",
+            "margin",
+        ] {
+            assert_eq!(
+                released_heading_test(&glyphs, reason, &[]),
+                vec![(0, reason.to_string())]
+            );
+        }
+        for title in [
+            "USER PROMPT",
+            "(d) Following vs. ignoring summaries",
+            "References",
+            "2. REFERENCES",
+            "Published as a conference paper",
+            "Table 2: Results",
+        ] {
+            let mut g = heading_test_lines();
+            g[0].unicode = title.into();
+            assert_eq!(
+                released_heading_test(&g, "figure", &[]),
+                vec![(0, "figure".into())],
+                "{title}"
+            );
+        }
+        let mut image = box_region(60.0, 550.0, 510.0, 620.0);
+        image.kind = "image".into();
+        assert_eq!(
+            released_heading_test(&glyphs, "figure", &[image.clone()]).len(),
+            1
+        );
+
+        // The reported box of a clipped image may cover body text as well.
+        image.bbox = [-440.0, 80.0, 640.0, 650.0];
+        assert!(released_heading_test(&glyphs, "figure", &[image]).is_empty());
+
+        let mut code = heading_test_lines();
+        code[0].font_name = "Courier-Bold".into();
+        assert_eq!(released_heading_test(&code, "figure", &[]).len(), 1);
+
+        let mut math = heading_test_lines();
+        math[1].unicode = "x = y + 2".into();
+        math[1].font_name = "CMMI10".into();
+        math[1].bbox[0] = 180.0;
+        math[1].matrix[4] = 180.0;
+        math[1].bbox[2] = 260.0;
+        assert_eq!(released_heading_test(&math, "figure", &[]).len(), 1);
+
+        let lines: Vec<_> = glyphs.iter().map(|g| visual_line(vec![g])).collect();
+        let mut figure = vec![
+            (0, "figure".into()),
+            (1, "figure".into()),
+            (2, "figure".into()),
+        ];
+        let before = figure.clone();
+        release_prose_section_headings(&lines, &mut figure, &[], &heading_test_pages());
+        assert_eq!(figure, before);
+
+        let mut header = heading_test_lines();
+        for g in &mut header {
+            g.bbox[1] += 160.0;
+            g.bbox[3] += 160.0;
+            g.matrix[5] += 160.0;
+        }
+        assert_eq!(released_heading_test(&header, "figure", &[]).len(), 1);
+
+        let mut repeated = heading_test_lines();
+        let mut other = repeated[0].clone();
+        other.id = 3;
+        other.page_index = 1;
+        repeated.push(other);
+        assert_eq!(released_heading_test(&repeated, "figure", &[]).len(), 1);
+
+        let mut algorithm = heading_test_lines();
+        let mut caption = wide(
+            3,
+            72.0,
+            630.0,
+            "Algorithm 1: Training procedure",
+            250.0,
+            10.0,
+        );
+        caption.font_name = "NimbusRomNo9L-Medi".into();
+        let mut step = wide(
+            4,
+            72.0,
+            552.0,
+            "1: return the translated document",
+            250.0,
+            10.0,
+        );
+        step.font_name = "NimbusRomNo9L-Regu".into();
+        algorithm.extend([caption, step]);
+        let rules = [
+            box_region(60.0, 650.0, 510.0, 650.0),
+            box_region(60.0, 620.0, 510.0, 620.0),
+            box_region(60.0, 540.0, 510.0, 540.0),
+        ];
+        let lines: Vec<_> = algorithm.iter().map(|g| visual_line(vec![g])).collect();
+        assert!(!ruled_algorithm_glyphs(&lines, &rules).is_empty());
+        assert_eq!(released_heading_test(&algorithm, "figure", &rules).len(), 1);
     }
 
     #[test]

@@ -5337,6 +5337,11 @@ pub(crate) fn is_name_byline(text: &str) -> bool {
 /// `Infinitary` is a heading word, so the short-name cap stays at 9.
 fn name_tokens(text: &str, max_tokens: usize) -> Option<Vec<&str>> {
     let trimmed = text.trim();
+    // Standard headings such as Related Work are document structure,
+    // even though their title case resembles a person's name.
+    if crate::segment::standard_section_title(trimmed) {
+        return None;
+    }
     // `Overall Objective.` and `Mask Segmentation Loss.` are run-in headings.
     // A byline (`Roberto Infante`) does not end in a period after a full word.
     if heading_period(trimmed) {
@@ -6764,6 +6769,28 @@ mod tests {
             "算法（against oblivious adversaries）存在",
         );
         assert!(!gloss.contains("against"), "{gloss}");
+    }
+
+    #[test]
+    fn standard_section_titles_are_not_personal_names() {
+        for (source, translated) in [
+            ("Related Work", "相关工作"),
+            ("Experimental Setup", "实验设置"),
+            ("Results And Discussion", "结果与讨论"),
+        ] {
+            assert!(!is_personal_name(source), "{source}");
+            assert!(!is_author_list(source), "{source}");
+            assert_eq!(intentional_keep_kind(source), None, "{source}");
+            assert_eq!(restore_credit_names(source, translated), translated);
+        }
+        for name in [
+            "Roberto Infante",
+            "Ada Lovelace",
+            "Grace Hopper, Ada Lovelace",
+        ] {
+            assert!(is_author_list(name), "{name}");
+            assert_eq!(restore_credit_names(name, "中文姓名"), name);
+        }
     }
 
     #[test]
