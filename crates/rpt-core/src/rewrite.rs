@@ -21488,6 +21488,19 @@ fn seat_author_columns(
             if line.ids.iter().any(|id| succeeded.contains(id)) {
                 continue;
             }
+            // A title-page author block kept untouched by segmentation stays in
+            // its source glyphs and positions rather than being redrawn in CJK.
+            if line.ids.iter().any(|id| {
+                extraction.glyphs.iter().any(|glyph| {
+                    glyph.id == *id
+                        && matches!(
+                            &glyph.disposition,
+                            Disposition::KeptOriginal { reason } if reason == "author-block"
+                        )
+                })
+            }) {
+                continue;
+            }
             let text = line.text.trim();
             if !credit_kept_text(text) {
                 continue;
@@ -22165,6 +22178,10 @@ fn hang_kept_author_marks(
                 && is_footnote_symbol(&glyph.unicode)
                 && !succeeded.contains(&glyph.id)
                 && !claimed.contains(&glyph.id)
+                && !matches!(
+                    &glyph.disposition,
+                    Disposition::KeptOriginal { reason } if reason == "author-block"
+                )
         })
         .collect();
     if marks.is_empty() {
@@ -49134,7 +49151,7 @@ ET";
 
     #[test]
     fn positioned_word_gaps_survive_an_unchanged_redraw() {
-        let content = b"BT /F1 17 Tf \
+        let content = b"BT /F1 11 Tf \
 1 0 0 1 72 640 Tm [(Attention) -250 (Is) -250 (All) -250 (You) -250 (Need)] TJ \
 /F1 10 Tf \
 1 0 0 1 72 610 Tm [(avaswani@google.com) -800 (Google) -250 (Brain)] TJ \

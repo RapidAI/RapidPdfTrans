@@ -2371,6 +2371,7 @@ fn assemble(
     kept.extend(detach_figure_text_layers(&mut lines));
     kept.extend(detach_junk_ocr_pages(&mut lines));
     kept.extend(detach_low_quality_ocr(&mut lines, regions, pages));
+    let author_block = title_page_author_block_glyphs(&lines, pages);
     attach_markers(&mut lines);
     // The body line is split where a superscript (`d_model×d_k`) leaves a
     // hole. Join the shards while those scripts are still their own lines.
@@ -2601,6 +2602,20 @@ fn assemble(
         let at = seg.glyph_ids.iter().position(|id| *id == host).unwrap_or(0);
         seg.glyph_ids.insert(at, cap);
         kept.retain(|(id, _)| *id != cap);
+    }
+    if !author_block.is_empty() {
+        let author_ids: HashSet<u32> = author_block.iter().map(|(id, _)| *id).collect();
+        segments.retain(|seg| !seg.glyph_ids.iter().all(|id| author_ids.contains(id)));
+        let remaining_seg_ids: HashSet<u32> = segments
+            .iter()
+            .flat_map(|seg| seg.glyph_ids.iter().copied())
+            .collect();
+        let already_kept: HashSet<u32> = kept.iter().map(|(id, _)| *id).collect();
+        for (id, reason) in author_block {
+            if !remaining_seg_ids.contains(&id) && !already_kept.contains(&id) {
+                kept.push((id, reason));
+            }
+        }
     }
     for (id, seg) in segments.iter_mut().enumerate() {
         seg.id = id as u32;
@@ -9229,6 +9244,624 @@ fn eat_roman_group(bytes: &[u8], index: usize, one: u8, five: u8, ten: u8) -> us
     index
 }
 
+/// Keep the title-page author block (author names, affiliation marks,
+/// institutions, locations, emails, project URLs, and author-note legends)
+/// completely untouched on page 1, between the paper title and the Abstract /
+/// first body section.
+///
+/// Identify the block here and remove complete author-block segments after
+/// the page has been segmented, preserving segmentation of the surrounding
+/// title and body text.
+fn title_page_author_block_glyphs(
+    lines: &[VisualLine<'_>],
+    pages: &[PageInfo],
+) -> Vec<(u32, String)> {
+    if lines.iter().any(|line| line.page == 0 && line.toc) {
+        return Vec::new();
+    }
+    let page0_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.page == 0 && !line.text.trim().is_empty())
+        .map(|(idx, _)| idx)
+        .collect();
+    if page0_indices.len() < 3 {
+        return Vec::new();
+    }
+
+    let max_y = page0_indices
+        .iter()
+        .map(|&idx| lines[idx].y)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let (page_bottom, page_height) = pages
+        .iter()
+        .find(|p| p.index == 0)
+        .map(|p| (p.media_box[1], (p.media_box[3] - p.media_box[1]).abs()))
+        .filter(|&(_, h)| h > 0.0)
+        .unwrap_or((0.0, max_y + 72.0));
+
+    let mut body_sizes: Vec<f32> = page0_indices
+        .iter()
+        .filter(|&&idx| lines[idx].text.trim().chars().count() >= 4)
+        .map(|&idx| lines[idx].size)
+        .collect();
+    if body_sizes.is_empty() {
+        return Vec::new();
+    }
+    body_sizes.sort_by(|a, b| a.total_cmp(b));
+    let body_size = body_sizes[body_sizes.len() / 2].max(1.0);
+
+    struct BaselineRow {
+        y: f32,
+        left: f32,
+        right: f32,
+        max_size: f32,
+        line_indices: Vec<usize>,
+        joined_text: String,
+    }
+
+    let mut sorted = page0_indices;
+    sorted.sort_by(|&a, &b| {
+        lines[b]
+            .y
+            .total_cmp(&lines[a].y)
+            .then_with(|| lines[a].left.total_cmp(&lines[b].left))
+    });
+
+    let mut rows: Vec<BaselineRow> = Vec::new();
+    for idx in sorted {
+        let line = &lines[idx];
+        if let Some(last) = rows.last_mut() {
+            if (last.y - line.y).abs() <= 2.5 {
+                last.line_indices.push(idx);
+                last.left = last.left.min(line.left);
+                last.right = last.right.max(line.right);
+                last.max_size = last.max_size.max(line.size);
+                continue;
+            }
+        }
+        rows.push(BaselineRow {
+            y: line.y,
+            left: line.left,
+            right: line.right,
+            max_size: line.size,
+            line_indices: vec![idx],
+            joined_text: String::new(),
+        });
+    }
+    for row in &mut rows {
+        row.line_indices
+            .sort_by(|&a, &b| lines[a].left.total_cmp(&lines[b].left));
+        row.joined_text = row
+            .line_indices
+            .iter()
+            .map(|&idx| lines[idx].text.trim())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    // Step 1: Locate the paper title in the upper half of page 1.
+    let upper_cut = page_bottom + page_height * 0.45;
+    let is_title_candidate = |row: &BaselineRow| -> bool {
+        if row.y < upper_cut || row.max_size < body_size * 1.12 {
+            return false;
+        }
+        let text = row.joined_text.trim();
+        if is_abstract_boundary(text)
+            || is_section_heading_boundary(text)
+            || is_affiliation_mark_text(text)
+            || has_email_or_url(text)
+        {
+            return false;
+        }
+        let alpha = text.chars().filter(|c| c.is_alphabetic()).count();
+        let words = text.split_whitespace().count();
+        alpha >= 10 || words >= 2
+    };
+
+    let Some(title_size) = rows
+        .iter()
+        .filter(|r| is_title_candidate(r))
+        .map(|r| r.max_size)
+        .reduce(f32::max)
+    else {
+        return Vec::new();
+    };
+
+    let Some(title_start) = rows
+        .iter()
+        .position(|r| is_title_candidate(r) && r.max_size >= title_size * 0.90)
+    else {
+        return Vec::new();
+    };
+
+    let mut title_end = title_start;
+    let mut title_count = 1usize;
+    for idx in (title_start + 1)..rows.len() {
+        if title_count >= 5 {
+            break;
+        }
+        let row = &rows[idx];
+        let prev = &rows[title_end];
+        let gap = prev.y - row.y;
+        if gap > (title_size * 2.2).max(28.0) {
+            break;
+        }
+        let text = row.joined_text.trim();
+        if row.max_size >= title_size * 0.90
+            && !is_abstract_boundary(text)
+            && !is_section_heading_boundary(text)
+            && !is_affiliation_mark_text(text)
+            && !has_email_or_url(text)
+            && text.chars().filter(|c| c.is_alphabetic()).count() >= 2
+        {
+            title_end = idx;
+            title_count += 1;
+        } else if is_affiliation_mark_text(text) && row.max_size < title_size * 0.85 {
+            if let Some(next) = rows.get(idx + 1) {
+                if next.max_size >= title_size * 0.90
+                    && prev.y - next.y <= (title_size * 2.2).max(28.0)
+                {
+                    continue;
+                }
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+
+    let title_bottom_y = rows[title_end].y;
+    let lower_cut = page_bottom + page_height * 0.25;
+
+    // Step 2: Walk downward from below the title to collect the contiguous
+    // author / affiliation / email / URL / author-note block.
+    let mut kept_rows: Vec<usize> = Vec::new();
+    let mut pending_mark_rows: Vec<usize> = Vec::new();
+    let mut has_author_anchor = false;
+    let mut prev_y = title_bottom_y;
+    let mut ref_size = 0.0f32;
+
+    for row_idx in (title_end + 1)..rows.len() {
+        let row = &rows[row_idx];
+        if row.y < lower_cut {
+            break;
+        }
+        if title_bottom_y - row.y < title_size * 0.35 {
+            continue;
+        }
+
+        let gap = prev_y - row.y;
+        let max_gap = if has_author_anchor {
+            (title_size * 3.5).max(48.0)
+        } else {
+            (title_size * 6.0).max(90.0)
+        };
+        if gap > max_gap {
+            break;
+        }
+
+        let hit_boundary = row.line_indices.iter().any(|&idx| {
+            let t = lines[idx].text.trim();
+            is_abstract_boundary(t) || is_section_heading_boundary(t)
+        }) || is_abstract_boundary(&row.joined_text)
+            || is_section_heading_boundary(&row.joined_text);
+        if hit_boundary {
+            break;
+        }
+
+        let mark_size_cap = (if ref_size > 0.0 { ref_size } else { title_size }) * 0.85;
+        if row.max_size <= mark_size_cap.min(9.5) && is_affiliation_mark_text(&row.joined_text) {
+            pending_mark_rows.push(row_idx);
+            continue;
+        }
+
+        let row_texts: Vec<&str> = row
+            .line_indices
+            .iter()
+            .map(|&idx| lines[idx].text.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let is_legend = is_author_note_legend(&row.joined_text);
+        if !is_legend && is_prose_sentence_line(&row.joined_text) {
+            break;
+        }
+
+        let is_email = has_email_address_loose(&row.joined_text)
+            || row_texts.iter().any(|t| has_email_address_loose(t));
+        let is_url = has_project_url(&row.joined_text)
+            || row_texts.iter().any(|t| has_project_url(t));
+        let has_marks_above = !pending_mark_rows.is_empty();
+        let is_author = is_title_page_author_row(&row.joined_text, &row_texts, has_marks_above || has_author_anchor);
+        let is_affil = row.max_size >= body_size * 0.72
+            && is_title_page_affiliation_row(&row.joined_text, &row_texts);
+        let is_loc = has_author_anchor
+            && row.max_size >= body_size * 0.72
+            && is_title_page_location_row(&row.joined_text, &row_texts);
+        let is_date = has_author_anchor && is_title_page_date_row(&row.joined_text);
+        let is_short_org = has_author_anchor
+            && row.max_size >= body_size * 0.72
+            && gap <= (ref_size.max(body_size) * 2.2)
+            && is_short_org_row(&row.joined_text);
+
+        let accepted = is_author
+            || is_affil
+            || is_email
+            || is_url
+            || (has_author_anchor && (is_legend || is_loc || is_date || is_short_org));
+        if !accepted {
+            break;
+        }
+
+        for mark_idx in pending_mark_rows.drain(..) {
+            let mark_row = &rows[mark_idx];
+            let dy = mark_row.y - row.y;
+            let horiz_overlap = mark_row.left <= row.right + 10.0 && mark_row.right >= row.left - 10.0;
+            if dy > 0.0 && dy <= (row.max_size * 1.65).max(12.0) && horiz_overlap {
+                kept_rows.push(mark_idx);
+            }
+        }
+
+        kept_rows.push(row_idx);
+        if is_author || is_affil || is_email || is_url {
+            has_author_anchor = true;
+        }
+        prev_y = row.y;
+        ref_size = ref_size.max(row.max_size);
+    }
+
+    if !has_author_anchor || kept_rows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut kept = Vec::new();
+    for row_idx in kept_rows {
+        for &line_idx in &rows[row_idx].line_indices {
+            for glyph in &lines[line_idx].glyphs {
+                kept.push((glyph.id, "author-block".into()));
+            }
+        }
+    }
+    kept
+}
+
+fn is_abstract_boundary(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c: char| matches!(c, '.' | ':' | '—' | '-' | '–' | '•'));
+    first.eq_ignore_ascii_case("abstract")
+}
+
+fn is_section_heading_boundary(text: &str) -> bool {
+    let trimmed = text.trim();
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    let num = matches!(first.trim_end_matches('.'), "1" | "I" | "II" | "0");
+    if !num {
+        return false;
+    }
+    let s = second
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_lowercase();
+    matches!(
+        s.as_str(),
+        "introduction" | "overview" | "background" | "motivation" | "preliminaries" | "method"
+    )
+}
+
+fn is_affiliation_mark_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let mut has_mark = false;
+    for tok in &tokens {
+        let all_mark = tok.chars().all(|c| {
+            c.is_ascii_digit()
+                || matches!(
+                    c,
+                    ',' | ';' | '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '◊' | '◦' | '•' | '✉' | '♠' | '♥' | '♣' | '♦' | '♯' | '♭' | '♮' | '(' | ')' | '+'
+                )
+        });
+        let single_letter = tok.chars().count() == 1 && tok.chars().all(|c| c.is_ascii_lowercase());
+        if all_mark || single_letter {
+            if tok.chars().any(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '◊' | '◦' | '•' | '✉')
+                    || single_letter
+            }) {
+                has_mark = true;
+            }
+        } else {
+            return false;
+        }
+    }
+    if tokens.iter().any(|tok| {
+        let digits: String = tok.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.len() >= 3 && !tok.contains(',')
+    }) {
+        return false;
+    }
+    has_mark
+}
+
+fn has_email_address_loose(text: &str) -> bool {
+    if crate::translate::has_email_address(text) {
+        return true;
+    }
+    text.split_whitespace().any(|tok| {
+        let tok = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '(' | ')' | '<' | '>'));
+        tok.split_once('@')
+            .is_some_and(|(u, h)| !u.is_empty() && h.contains('.') && !h.starts_with('.'))
+    })
+}
+
+fn has_project_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("http://")
+        || lower.contains("https://")
+        || lower.contains("www.")
+        || lower.contains("github.com/")
+        || lower.contains("github.io")
+        || lower.contains("huggingface.co/")
+}
+
+fn has_email_or_url(text: &str) -> bool {
+    has_email_address_loose(text) || has_project_url(text)
+}
+
+fn is_author_note_legend(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.split_whitespace().count() > 18 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        "equal contribution",
+        "contributed equally",
+        "corresponding author",
+        "project lead",
+        "co-first",
+        "equal advising",
+        "senior author",
+        "work done during",
+        "work performed during",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn is_prose_sentence_line(text: &str) -> bool {
+    let trimmed = text.trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() < 7 {
+        return false;
+    }
+    let connectors = [
+        "of", "for", "and", "the", "de", "la", "at", "in", "on", "van", "der", "von", "zu", "da", "del", "di", "du", "et", "und",
+    ];
+    let lower_prose = words
+        .iter()
+        .filter(|w| {
+            let bare = w.trim_matches(|c: char| !c.is_alphabetic());
+            !bare.is_empty()
+                && bare.chars().next().is_some_and(|c| c.is_lowercase())
+                && !connectors.contains(&bare.to_ascii_lowercase().as_str())
+        })
+        .count();
+    lower_prose * 10 >= words.len() * 4 && lower_prose >= 4
+}
+
+fn strip_author_marks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '◊' | '◦' | '•' | '✉' | '´' | '\u{60}' | '¨'
+        ) || ch.is_ascii_digit()
+        {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_title_page_author_row(joined: &str, parts: &[&str], has_context: bool) -> bool {
+    let check = |raw: &str| -> bool {
+        let cleaned = strip_author_marks(raw);
+        let cleaned = cleaned.trim().trim_end_matches(',');
+        if cleaned.is_empty() {
+            return false;
+        }
+        if crate::translate::is_author_list(cleaned)
+            || crate::translate::is_name_byline(cleaned)
+            || crate::translate::whole_line_is_personal_name(cleaned)
+        {
+            return true;
+        }
+        // Fallback for multi-author lines with long surnames (e.g. Narasimhan,
+        // Krishnamurthy) or accents/particles when separated by commas/"and" or
+        // backed by superscript marks / an earlier author anchor.
+        if !has_context && !cleaned.contains(',') && !cleaned.contains(" and ") {
+            return false;
+        }
+        if has_institution_keyword(cleaned) {
+            return false;
+        }
+        let mut segments: Vec<&str> = Vec::new();
+        for piece in cleaned.split(',') {
+            for sub in piece.split(" and ") {
+                let s = sub.trim();
+                if !s.is_empty() {
+                    segments.push(s);
+                }
+            }
+        }
+        if segments.is_empty() || segments.len() > 14 {
+            return false;
+        }
+        if !has_context && segments.len() < 2 {
+            return false;
+        }
+        segments.iter().all(|seg| {
+            let words: Vec<&str> = seg.split_whitespace().collect();
+            let max_words = if segments.len() == 1 && has_context { 24 } else { 6 };
+            if words.len() < 2 || words.len() > max_words {
+                return false;
+            }
+            words.iter().all(|tok| {
+                let bare = tok.trim_matches(|c: char| matches!(c, '.' | '-' | '’' | '\''));
+                if bare.is_empty() {
+                    return true;
+                }
+                let lower = bare.to_ascii_lowercase();
+                if matches!(lower.as_str(), "van" | "der" | "de" | "la" | "von" | "da" | "di" | "du" | "le") {
+                    return true;
+                }
+                bare.chars().next().is_some_and(|c| c.is_uppercase())
+                    && bare.chars().all(|c| c.is_alphabetic() || matches!(c, '.' | '-' | '\'' | '’'))
+            })
+        })
+    };
+
+    if check(joined) {
+        return true;
+    }
+    !parts.is_empty() && parts.iter().all(|p| check(p))
+}
+
+fn has_institution_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "university" | "universite" | "universitat" | "universitaet"
+                | "institute" | "institution" | "laboratory" | "laboratories" | "lab" | "labs"
+                | "department" | "school" | "faculty" | "college" | "center" | "centre"
+                | "group" | "division" | "academy" | "polytechnic" | "hospital" | "clinic"
+                | "research" | "google" | "microsoft" | "facebook" | "meta" | "deepmind"
+                | "openai" | "nvidia" | "ibm" | "adobe" | "amazon" | "aws" | "apple"
+                | "baidu" | "tencent" | "alibaba" | "huawei" | "samsung" | "intel"
+                | "qualcomm" | "oracle" | "salesforce" | "bytedance" | "sensetime"
+                | "stanford" | "berkeley" | "oxford" | "cambridge" | "mit" | "cmu"
+                | "eth" | "epfl" | "inria" | "cifar" | "snap" | "inc" | "corp" | "ltd"
+                | "bu" | "fair" | "cornell" | "princeton" | "harvard" | "columbia"
+                | "toronto" | "tsinghua" | "peking" | "nankai" | "xidian" | "wuhan"
+                | "zhejiang" | "fudan" | "singapore" | "edinburgh" | "darmstadt" | "radboud"
+        )
+    })
+}
+
+fn is_title_page_affiliation_row(joined: &str, parts: &[&str]) -> bool {
+    let cleaned = strip_author_marks(joined);
+    if crate::translate::is_institution_line(&cleaned)
+        || parts
+            .iter()
+            .any(|p| crate::translate::is_institution_line(&strip_author_marks(p)))
+    {
+        return true;
+    }
+    if has_institution_keyword(&cleaned) {
+        let trimmed = joined.trim();
+        let ends_sentence = trimmed.ends_with(['?', '!'])
+            || (trimmed.ends_with('.')
+                && !trimmed.ends_with("Inc.")
+                && !trimmed.ends_with("Ltd.")
+                && !trimmed.ends_with("Corp.")
+                && !trimmed.ends_with("Co."));
+        return !ends_sentence;
+    }
+    false
+}
+
+fn is_title_page_location_row(joined: &str, parts: &[&str]) -> bool {
+    let check = |s: &str| -> bool {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.ends_with(['.', '?', '!']) {
+            return false;
+        }
+        if !trimmed.contains(',') {
+            return false;
+        }
+        let tokens: Vec<&str> = trimmed
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.len() < 2 || tokens.len() > 24 {
+            return false;
+        }
+        tokens.iter().all(|tok| {
+            let bare = tok.trim_matches(|c: char| matches!(c, '.' | '-' | '(' | ')'));
+            !bare.is_empty()
+                && (bare.chars().next().is_some_and(|c| c.is_uppercase() || c.is_ascii_digit())
+                    || matches!(bare.to_ascii_lowercase().as_str(), "the" | "of" | "and" | "de" | "la"))
+        })
+    };
+    check(joined) || (!parts.is_empty() && parts.iter().all(|p| check(p)))
+}
+
+fn is_title_page_date_row(text: &str) -> bool {
+    let trimmed = text.trim();
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    let months = [
+        "january", "february", "march", "april", "may", "june", "july", "august", "september",
+        "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+        "sept", "oct", "nov", "dec",
+    ];
+    let has_month = words
+        .iter()
+        .any(|w| months.contains(&w.trim_matches(',').to_ascii_lowercase().as_str()));
+    let has_year = words.iter().any(|w| {
+        let digits: String = w.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.len() == 4 && (digits.starts_with("19") || digits.starts_with("20"))
+    });
+    has_month && has_year
+}
+
+fn is_short_org_row(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.ends_with(['?', '!']) {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("figure") || lower.starts_with("table") || lower.starts_with("(a)") || lower.starts_with("g1") {
+        return false;
+    }
+    words.iter().all(|w| {
+        let bare = w.trim_matches(|c: char| matches!(c, '.' | ',' | '(' | ')'));
+        !bare.is_empty()
+            && bare.chars().next().is_some_and(|c| c.is_uppercase())
+            && bare.chars().all(|c| c.is_alphabetic() || matches!(c, '-' | '.' | '&'))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12588,15 +13221,15 @@ mod tests {
         );
         assert!(seg.kept.iter().any(|(_, reason)| reason == "figure"));
         assert!(seg.kept.iter().any(|(_, reason)| reason == "table"));
-        let author = seg
-            .segments
-            .iter()
-            .find(|item| item.page_index == 0 && item.text.contains("Zhang"))
-            .expect("author line");
         assert!(
-            author.text.contains('1') && author.text.contains('∗'),
-            "superscripts should travel with the author line: {}",
-            author.text
+            seg.segments
+                .iter()
+                .all(|item| !(item.page_index == 0 && item.text.contains("Zhang"))),
+            "title-page author line should stay out of segments"
+        );
+        assert!(
+            seg.kept.iter().any(|(_, reason)| reason == "author-block"),
+            "title-page author block should be kept original"
         );
         let abstract_seg = seg
             .segments
@@ -19269,6 +19902,180 @@ mod tests {
         );
         assert!(numbered_item_body("1.1 构建基于大语言模型的应用").is_none());
     }
+    #[test]
+    fn title_page_author_block_with_superscripts_affiliations_and_urls_stays_untouched() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push_line = |y: f32, x0: f32, size: f32, text: &str| {
+            let mut x = x0;
+            for ch in text.chars() {
+                let mut g = glyph(id, x, y, &ch.to_string(), false);
+                g.font_size = size;
+                g.bbox = [x, y, x + size * 0.55, y + size];
+                g.advance = [size * 0.55, 0.0];
+                glyphs.push(g);
+                id += 1;
+                x += size * 0.55;
+            }
+        };
+        // Paper title with a raised superscript ("S^2Ctrl")
+        push_line(743.6, 122.0, 10.0, "2");
+        push_line(738.4, 114.0, 14.3, "S Ctrl: Speculative Steering for Non-Blocking VLA Control");
+        // Author superscripts + author line
+        push_line(710.3, 126.0, 8.0, "1,* 2,* 3,*");
+        push_line(705.9, 64.0, 12.0, "Chujie Wang  Yuhao Pan  Sibo He");
+        // Affiliation superscripts + institution line
+        push_line(691.8, 117.0, 6.0, "1 2 3");
+        push_line(688.0, 121.0, 9.0, "Wuhan University  Xidian University");
+        // Author-note legend & project URL
+        push_line(675.9, 211.0, 6.0, "* †");
+        push_line(672.0, 215.0, 9.0, "Equal contribution. Corresponding authors.");
+        push_line(658.0, 180.0, 9.0, "Project Page https://example.github.io/s2ctrl/");
+        // Abstract heading + body prose
+        push_line(615.0, 275.0, 12.0, "Abstract");
+        push_line(
+            596.0,
+            72.0,
+            10.0,
+            "General-purpose vision-language models offer strong semantic understanding and reasoning.",
+        );
+
+        let pages = vec![PageInfo {
+            index: 0,
+            object_id: "1 0".into(),
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            rotate: 0,
+        }];
+        let out = segment_placed(&glyphs, &SegmentFlags::default(), &[], &pages);
+        let seg_texts: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            seg_texts.iter().any(|t| t.contains("Speculative Steering")),
+            "paper title must remain a segment: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().any(|t| t.contains("Abstract")),
+            "Abstract heading must remain a segment: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().any(|t| t.contains("vision-language models")),
+            "Abstract body must remain a segment: {seg_texts:?}"
+        );
+        for forbidden in [
+            "Chujie",
+            "Yuhao",
+            "Wuhan University",
+            "Equal contribution",
+            "example.github.io",
+        ] {
+            assert!(
+                seg_texts.iter().all(|t| !t.contains(forbidden)),
+                "author-block text {forbidden:?} should not enter segments: {seg_texts:?}"
+            );
+        }
+        assert!(
+            out.kept.iter().any(|(_, reason)| reason == "author-block"),
+            "author-block glyphs must be marked kept"
+        );
+    }
+
+    #[test]
+    fn title_page_author_block_stops_before_unlabelled_abstract_prose() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push_line = |y: f32, x0: f32, size: f32, text: &str| {
+            let mut x = x0;
+            for ch in text.chars() {
+                let mut g = glyph(id, x, y, &ch.to_string(), false);
+                g.font_size = size;
+                g.bbox = [x, y, x + size * 0.55, y + size];
+                g.advance = [size * 0.55, 0.0];
+                glyphs.push(g);
+                id += 1;
+                x += size * 0.55;
+            }
+        };
+        push_line(697.6, 75.0, 12.0, "Energy and momentum relaxation of heavy fermion in dense plasma");
+        push_line(677.3, 271.0, 7.0, "* †");
+        push_line(673.7, 192.0, 10.0, "Sreemoyee Sarkar and Abhee K. Dutt-Mazumder");
+        push_line(663.1, 82.0, 9.0, "High Energy Physics Division, Saha Institute of Nuclear Physics, Kolkata, India");
+        push_line(
+            643.2,
+            118.0,
+            9.0,
+            "We determine the drag and the momentum diffusion coefficients of heavy fermion in dense plasma.",
+        );
+
+        let pages = vec![PageInfo {
+            index: 0,
+            object_id: "1 0".into(),
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            rotate: 0,
+        }];
+        let out = segment_placed(&glyphs, &SegmentFlags::default(), &[], &pages);
+        let seg_texts: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            seg_texts.iter().any(|t| t.contains("Energy and momentum relaxation")),
+            "title must remain translatable: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().any(|t| t.contains("We determine the drag")),
+            "unlabelled abstract prose must remain translatable: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().all(|t| !t.contains("Sreemoyee") && !t.contains("Saha Institute")),
+            "authors and affiliation must be kept untouched: {seg_texts:?}"
+        );
+    }
+
+    #[test]
+    fn page_one_without_author_block_does_not_lock_body_prose() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push_line = |y: f32, x0: f32, size: f32, text: &str| {
+            let mut x = x0;
+            for ch in text.chars() {
+                let mut g = glyph(id, x, y, &ch.to_string(), false);
+                g.font_size = size;
+                g.bbox = [x, y, x + size * 0.55, y + size];
+                g.advance = [size * 0.55, 0.0];
+                glyphs.push(g);
+                id += 1;
+                x += size * 0.55;
+            }
+        };
+        push_line(700.0, 72.0, 14.0, "Technical Note on Distributed Consensus");
+        push_line(
+            670.0,
+            72.0,
+            10.0,
+            "This note explains how replicated state machines tolerate network partitions in practice.",
+        );
+        push_line(
+            656.0,
+            72.0,
+            10.0,
+            "We assume asynchronous message delivery with bounded clock drift across nodes.",
+        );
+
+        let pages = vec![PageInfo {
+            index: 0,
+            object_id: "1 0".into(),
+            media_box: [0.0, 0.0, 612.0, 792.0],
+            rotate: 0,
+        }];
+        let out = segment_placed(&glyphs, &SegmentFlags::default(), &[], &pages);
+        assert!(
+            out.kept.iter().all(|(_, reason)| reason != "author-block"),
+            "body prose without an author block must never be locked"
+        );
+        assert!(
+            out.segments
+                .iter()
+                .any(|s| s.text.contains("replicated state machines")),
+            "body prose must stay segmented"
+        );
+    }
+
 }
 
 #[cfg(test)]
@@ -19286,4 +20093,5 @@ mod hyphen_model_names {
         }
         assert!(super::ocr_garbage_token("3jOV9rOIit"));
     }
+
 }
