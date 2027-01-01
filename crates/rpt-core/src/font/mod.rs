@@ -14,6 +14,7 @@ mod cmap;
 mod encoding;
 mod encoding_tables;
 mod predefined;
+mod standard14;
 mod subset;
 mod texmath;
 mod ttf;
@@ -368,6 +369,10 @@ fn load_simple(
     let widths = if let Some(arr) = dict.get(b"Widths").ok().and_then(|o| array_of(doc, o)) {
         let values: Vec<f32> = arr.iter().filter_map(|o| as_f32(deref(doc, o))).collect();
         WidthMap::from_simple(first, &values, missing_width)
+    } else if let Some(map) =
+        standard14::widths_for(base_name, &simple, &differences_names, missing_width)
+    {
+        map
     } else {
         WidthMap::constant(if missing_width == 0.0 {
             0.0
