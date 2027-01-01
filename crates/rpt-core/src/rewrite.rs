@@ -538,12 +538,18 @@ fn rewrite_translation_once(
     // by the bilingual forms, so a side-by-side file is not a second copy of
     // every XObject.
     // The source pages, for the missing-font check at the end.
-    let source_pages: Vec<(u32, ObjectId, Vec<u8>, Dictionary)> = doc
+    let source_pages: Vec<SourcePage> = doc
         .get_pages()
         .into_iter()
         .map(|(number, id)| {
             let snap = snap_page(doc, id);
-            (number.saturating_sub(1), id, snap.content, snap.resources)
+            SourcePage {
+                index: number.saturating_sub(1),
+                page_id: id,
+                content: snap.content,
+                resources: snap.resources,
+                forms: snapshot_page_forms(doc, id),
+            }
         })
         .collect();
     let saved_pages = if compose.is_some() {
@@ -2511,31 +2517,138 @@ fn missing_font_names(doc: &Document, content: &[u8], resources: &Dictionary) ->
 /// QA: a page whose text names a font its resources lack paints nothing for
 /// that text. Such a page goes back to the source page; lost content is
 /// worse than an untranslated page.
+/// A page as it was before rewrite, for `restore_pages_with_missing_fonts`.
+struct SourcePage {
+    index: u32,
+    page_id: ObjectId,
+    content: Vec<u8>,
+    resources: Dictionary,
+    /// Form XObjects the page paints, nested ones included, with every
+    /// object they depend on. Rewrite edits form streams in place, so the
+    /// page content alone does not bring a form page back.
+    forms: Vec<(ObjectId, Object)>,
+}
+
+/// Copies of the form XObjects reachable from `page_id` and of every object
+/// reachable from them (their resources, fonts, nested forms, images).
+fn snapshot_page_forms(doc: &Document, page_id: ObjectId) -> Vec<(ObjectId, Object)> {
+    let resources = merged_resources(doc, page_id);
+    let mut roots = Vec::new();
+    collect_form_xobjects(doc, &resources, &mut roots);
+    let mut saved = Vec::new();
+    let mut seen = HashSet::default();
+    let mut stack = roots;
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || seen.len() > 20000 {
+            continue;
+        }
+        let Ok(object) = doc.get_object(id) else {
+            continue;
+        };
+        saved.push((id, object.clone()));
+        collect_references(object, &mut stack);
+    }
+    saved
+}
+
+fn collect_form_xobjects(doc: &Document, resources: &Dictionary, out: &mut Vec<ObjectId>) {
+    let Some(xobjects) = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|obj| dict_of(doc, obj))
+    else {
+        return;
+    };
+    for (_, value) in xobjects.iter() {
+        let Ok(id) = value.as_reference() else {
+            continue;
+        };
+        let is_form = doc
+            .get_object(id)
+            .ok()
+            .and_then(|obj| obj.as_stream().ok())
+            .and_then(|stream| stream.dict.get(b"Subtype").ok())
+            .and_then(|obj| obj.as_name().ok())
+            == Some(b"Form".as_slice());
+        if is_form {
+            out.push(id);
+        }
+    }
+}
+
+fn collect_references(object: &Object, out: &mut Vec<ObjectId>) {
+    match object {
+        Object::Reference(id) => out.push(*id),
+        Object::Array(items) => {
+            for item in items {
+                collect_references(item, out);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, value) in dict.iter() {
+                collect_references(value, out);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                collect_references(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn restore_pages_with_missing_fonts(
     doc: &mut Document,
-    source_pages: &[(u32, ObjectId, Vec<u8>, Dictionary)],
+    source_pages: &[SourcePage],
     extraction: &mut Extraction,
 ) -> Result<()> {
-    for (index, page_id, content, resources) in source_pages {
-        let now = doc.get_page_content(*page_id);
-        let merged = merged_resources(doc, *page_id);
+    // Forms painted by a page that keeps its translation must not be put
+    // back, even when a restored page paints the same form.
+    let mut restoring = vec![false; source_pages.len()];
+    for (slot, source) in source_pages.iter().enumerate() {
+        let now = doc.get_page_content(source.page_id);
+        let merged = merged_resources(doc, source.page_id);
         let missing = missing_font_names(doc, &now, &merged);
         if missing.is_empty() {
             continue;
         }
         // The source itself may name a font it lacks; keep the translation.
-        if !missing_font_names(doc, content, resources).is_empty() {
+        if !missing_font_names(doc, &source.content, &source.resources).is_empty() {
             continue;
         }
-        let stream_id = doc.add_object(Stream::new(Dictionary::new(), content.clone()));
+        restoring[slot] = true;
+    }
+    let kept_forms: HashSet<ObjectId> = source_pages
+        .iter()
+        .zip(&restoring)
+        .filter(|(_, restore)| !**restore)
+        .flat_map(|(source, _)| source.forms.iter().map(|(id, _)| *id))
+        .collect();
+    for (source, restore) in source_pages.iter().zip(&restoring) {
+        if !restore {
+            continue;
+        }
+        let now = doc.get_page_content(source.page_id);
+        let merged = merged_resources(doc, source.page_id);
+        let missing = missing_font_names(doc, &now, &merged);
+        let stream_id = doc.add_object(Stream::new(Dictionary::new(), source.content.clone()));
         let page = doc
-            .get_object_mut(*page_id)
+            .get_object_mut(source.page_id)
             .and_then(|obj| obj.as_dict_mut())
             .map_err(|err| Error::Pdf(err.to_string()))?;
         page.set("Contents", Object::Reference(stream_id));
-        page.set("Resources", resources.clone());
+        page.set("Resources", source.resources.clone());
+        // Put back the forms the source page paints: rewrite blanks and
+        // moves their text in place, and the restored page draws them.
+        for (id, object) in &source.forms {
+            if kept_forms.contains(id) {
+                continue;
+            }
+            doc.objects.insert(*id, object.clone());
+        }
         extraction.diagnostics.push(crate::glyph::Diagnostic {
-            page_index: Some(*index),
+            page_index: Some(source.index),
             message: format!(
                 "missing font {} on translated page; page restored to source",
                 missing.join(", ")
@@ -30037,7 +30150,15 @@ fn reposition_listings(
     for shift in shifts {
         by_page.entry(shift.page).or_default().push(shift);
     }
+    let page_object = |page: u32| -> Option<ObjectId> {
+        extraction
+            .pages
+            .iter()
+            .find(|info| info.index == page)
+            .and_then(|info| parse_id(&info.object_id))
+    };
     for (page, page_shifts) in by_page {
+        let page_id = page_object(page);
         let mut stream = String::from("BT\n0 Tc 0 Tw 100 Tz 0 TL\n");
         let mut moved = Vec::new();
         let mut foreign: HashMap<String, ObjectId> = HashMap::default();
@@ -30092,7 +30213,7 @@ fn reposition_listings(
                     continue;
                 }
                 stream.push('/');
-                stream.push_str(&page_font_name(sample, page, &mut foreign));
+                stream.push_str(&page_font_name(doc, sample, page, page_id, &mut foreign));
                 stream.push(' ');
                 stream.push_str(&pdf_num(sample.font_size));
                 stream.push_str(" Tf ");
@@ -31480,7 +31601,15 @@ fn reposition_stacks(
     for shift in shifts {
         by_page.entry(shift.page).or_default().push(shift);
     }
+    let page_object = |page: u32| -> Option<ObjectId> {
+        extraction
+            .pages
+            .iter()
+            .find(|info| info.index == page)
+            .and_then(|info| parse_id(&info.object_id))
+    };
     for (page, page_shifts) in by_page {
+        let page_id = page_object(page);
         let mut stream = String::from("BT\n0 Tc 0 Tw 100 Tz 0 TL\n");
         let mut moved = Vec::new();
         let mut foreign: HashMap<String, ObjectId> = HashMap::default();
@@ -31506,7 +31635,7 @@ fn reposition_stacks(
                     continue;
                 }
                 stream.push('/');
-                stream.push_str(&page_font_name(glyph, page, &mut foreign));
+                stream.push_str(&page_font_name(doc, glyph, page, page_id, &mut foreign));
                 stream.push(' ');
                 stream.push_str(&pdf_num(glyph.font_size));
                 stream.push_str(" Tf ");
@@ -34147,10 +34276,52 @@ fn tounicode_cmap(font: &SubsetFont, base_name: &str) -> String {
 /// The resource name of `glyph`'s font on `page`. A paragraph that flows
 /// over a page break carries glyphs of the next page, whose `/F35` is not in
 /// this page's resources. Such a font is added under a name of its own.
-fn page_font_name(glyph: &Glyph, page: u32, foreign: &mut HashMap<String, ObjectId>) -> String {
+fn page_font_name(
+    doc: &Document,
+    glyph: &Glyph,
+    page: u32,
+    page_id: Option<ObjectId>,
+    foreign: &mut HashMap<String, ObjectId>,
+) -> String {
     if glyph.page_index == page {
-        return glyph.font_resource.clone();
+        // A glyph painted inside a form XObject names a font of that form's
+        // resources. Redrawn on the page, the same name is missing there (a
+        // page whose content is one form often has no /Font at all), and the
+        // missing-font check then threw the whole translated page away.
+        let Some(id) = glyph.font_object.as_deref().and_then(parse_id) else {
+            return glyph.font_resource.clone();
+        };
+        let Some(page_id) = page_id else {
+            return glyph.font_resource.clone();
+        };
+        let resources = merged_resources(doc, page_id);
+        let existing = resources
+            .get(b"Font")
+            .ok()
+            .and_then(|obj| dict_of(doc, obj))
+            .and_then(|fonts| fonts.get(glyph.font_resource.as_bytes()).ok())
+            .cloned();
+        match existing {
+            // The page already has this font under this name.
+            Some(Object::Reference(found)) if found == id => glyph.font_resource.clone(),
+            // The name is taken by another font: use a name of its own.
+            Some(_) => {
+                let name = format!("RPTX{}x{}", id.0, id.1);
+                foreign.insert(name.clone(), id);
+                name
+            }
+            // The name is free on the page: attach the form's font under it.
+            None => {
+                foreign.insert(glyph.font_resource.clone(), id);
+                glyph.font_resource.clone()
+            }
+        }
+    } else {
+        foreign_page_font_name(glyph, foreign)
     }
+}
+
+fn foreign_page_font_name(glyph: &Glyph, foreign: &mut HashMap<String, ObjectId>) -> String {
     let Some(id) = glyph.font_object.as_deref().and_then(parse_id) else {
         return glyph.font_resource.clone();
     };
@@ -36721,7 +36892,13 @@ mod tests {
         );
         let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
         doc.trailer.set("Root", catalog);
-        let snaps = vec![(0u32, page_id, source.clone(), resources)];
+        let snaps = vec![SourcePage {
+            index: 0,
+            page_id,
+            content: source.clone(),
+            resources,
+            forms: snapshot_page_forms(&doc, page_id),
+        }];
         let mut extraction = page_extraction(Vec::new());
         restore_pages_with_missing_fonts(&mut doc, &snaps, &mut extraction).unwrap();
         assert!(extraction.diagnostics.is_empty());
@@ -36736,6 +36913,165 @@ mod tests {
             doc.get_page_content(page_id).trim_ascii_end(),
             source.as_slice()
         );
+    }
+
+    fn form_page_doc() -> (Document, ObjectId, ObjectId, Vec<u8>, Vec<u8>) {
+        let mut doc = Document::with_version("1.5");
+        let font = doc.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Times-Roman"},
+        );
+        let form_bytes = b"BT /F1 12 Tf 72 700 Td (Hello form) Tj ET".to_vec();
+        let mut form_dict = dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {"Font" => dictionary! {"F1" => font}},
+        };
+        form_dict.set("Length", form_bytes.len() as i64);
+        let form = doc.add_object(Stream::new(form_dict, form_bytes.clone()));
+        let pages_id = doc.new_object_id();
+        let page_bytes = b"q /Fm0 Do Q".to_vec();
+        let content = doc.add_object(Stream::new(Dictionary::new(), page_bytes.clone()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content,
+            "Resources" => dictionary! {"XObject" => dictionary! {"Fm0" => form}},
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(
+                dictionary! {"Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1},
+            ),
+        );
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        (doc, page_id, form, page_bytes, form_bytes)
+    }
+
+    fn form_bytes_of(doc: &Document, form: ObjectId) -> Vec<u8> {
+        doc.get_object(form)
+            .and_then(|obj| obj.as_stream())
+            .unwrap()
+            .get_plain_content()
+            .unwrap()
+    }
+
+    #[test]
+    fn restoring_a_form_page_puts_back_the_edited_form_stream() {
+        let (mut doc, page_id, form, page_bytes, form_bytes) = form_page_doc();
+        let snaps = vec![SourcePage {
+            index: 0,
+            page_id,
+            content: page_bytes.clone(),
+            resources: merged_resources(&doc, page_id),
+            forms: snapshot_page_forms(&doc, page_id),
+        }];
+        // Rewrite blanked the text inside the form and redrew it on the page
+        // with the form's font, which the page resources do not have.
+        doc.get_object_mut(form)
+            .and_then(|obj| obj.as_stream_mut())
+            .unwrap()
+            .set_plain_content(b"BT /F1 12 Tf 72 700 Td ET".to_vec());
+        let redraw = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 680 Td (Hello form) Tj ET".to_vec(),
+        ));
+        append_contents(&mut doc, page_id, redraw).unwrap();
+        let mut extraction = page_extraction(Vec::new());
+        restore_pages_with_missing_fonts(&mut doc, &snaps, &mut extraction).unwrap();
+        assert_eq!(extraction.diagnostics.len(), 1);
+        assert_eq!(
+            doc.get_page_content(page_id).trim_ascii_end(),
+            page_bytes.as_slice()
+        );
+        assert_eq!(form_bytes_of(&doc, form), form_bytes);
+    }
+
+    #[test]
+    fn a_form_shared_with_a_translated_page_is_not_put_back() {
+        let (mut doc, page_id, form, page_bytes, _) = form_page_doc();
+        let pages_id = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Parent")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let other_content = doc.add_object(Stream::new(Dictionary::new(), page_bytes.clone()));
+        let other_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => other_content,
+            "Resources" => dictionary! {"XObject" => dictionary! {"Fm0" => form}},
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let snaps: Vec<SourcePage> = [(0u32, page_id), (1u32, other_id)]
+            .into_iter()
+            .map(|(index, id)| SourcePage {
+                index,
+                page_id: id,
+                content: doc.get_page_content(id),
+                resources: merged_resources(&doc, id),
+                forms: snapshot_page_forms(&doc, id),
+            })
+            .collect();
+        let edited = b"BT /F1 12 Tf 72 700 Td (edited) Tj ET".to_vec();
+        doc.get_object_mut(form)
+            .and_then(|obj| obj.as_stream_mut())
+            .unwrap()
+            .set_plain_content(edited.clone());
+        let redraw = doc.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F9 12 Tf 72 680 Td (x) Tj ET".to_vec(),
+        ));
+        append_contents(&mut doc, page_id, redraw).unwrap();
+        let mut extraction = page_extraction(Vec::new());
+        restore_pages_with_missing_fonts(&mut doc, &snaps, &mut extraction).unwrap();
+        assert_eq!(extraction.diagnostics.len(), 1);
+        assert_eq!(form_bytes_of(&doc, form), edited);
+    }
+
+    #[test]
+    fn a_glyph_redrawn_from_a_form_gets_its_font_on_the_page() {
+        let (doc, page_id, form, _, _) = form_page_doc();
+        let font = doc
+            .get_object(form)
+            .and_then(|obj| obj.as_stream())
+            .unwrap()
+            .dict
+            .get(b"Resources")
+            .ok()
+            .and_then(|obj| dict_of(&doc, obj))
+            .unwrap()
+            .get(b"Font")
+            .ok()
+            .and_then(|obj| dict_of(&doc, obj))
+            .unwrap()
+            .get(b"F1")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let mut glyph = ink_glyph(1, 72.0, 700.0, 12.0, "H");
+        glyph.page_index = 0;
+        glyph.font_resource = "F1".into();
+        glyph.font_object = Some(object_id_string(font));
+        glyph.source.kind = SourceKind::FormXObject;
+        let mut foreign = HashMap::default();
+        let name = page_font_name(&doc, &glyph, 0, Some(page_id), &mut foreign);
+        assert_eq!(name, "F1");
+        assert_eq!(foreign.get("F1"), Some(&font));
+
+        // A page font of the same name that is another font: alias it.
+        let mut doc2 = doc.clone();
+        let other = doc2.add_object(
+            dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"},
+        );
+        let mut resources = merged_resources(&doc2, page_id);
+        resources.set("Font", dictionary! {"F1" => other});
+        doc2.get_object_mut(page_id)
+            .and_then(|obj| obj.as_dict_mut())
+            .unwrap()
+            .set("Resources", resources);
+        let mut foreign = HashMap::default();
+        let name = page_font_name(&doc2, &glyph, 0, Some(page_id), &mut foreign);
+        assert_eq!(name, format!("RPTX{}x{}", font.0, font.1));
+        assert_eq!(foreign.get(&name), Some(&font));
     }
 
     fn page_extraction(glyphs: Vec<Glyph>) -> Extraction {
