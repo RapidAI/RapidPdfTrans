@@ -13071,6 +13071,26 @@ fn display_run_note(
     None
 }
 
+/// Figure panel labels like `(a) ...` or `(d) Following vs. ignoring summaries`.
+/// Numbered body items (`(2) Co-execution interference.`) and unit headers
+/// (`(ms) Model Meas.`) end in a sentence/abbreviation period and use a digit
+/// or non-roman unit token rather than a panel index.
+fn is_figure_panel_audit_source(source: &str) -> bool {
+    let trimmed = source.trim();
+    if !crate::segment::is_panel_label(trimmed) {
+        return false;
+    }
+    if trimmed.ends_with('.') {
+        return false;
+    }
+    let Some(close) = trimmed.find(')') else {
+        return false;
+    };
+    let index = &trimmed[1..close];
+    (index.len() == 1 && index.chars().all(|ch| ch.is_ascii_alphabetic()))
+        || matches!(index.to_ascii_lowercase().as_str(), "ii" | "iii" | "iv" | "vi")
+}
+
 fn audit_figure_labels(drawn: &[Drawn], extraction: &Extraction) -> Vec<(Option<u32>, String)> {
     let mut notes = Vec::new();
     // A drawn line carries its segment's glyph ids. Searching every glyph
@@ -13094,7 +13114,7 @@ fn audit_figure_labels(drawn: &[Drawn], extraction: &Extraction) -> Vec<(Option<
         }
         glyphs.sort_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
         let source: String = glyphs.iter().map(|glyph| glyph.unicode.as_str()).collect();
-        if crate::segment::is_panel_label(&source) {
+        if is_figure_panel_audit_source(&source) {
             notes.push((
                 Some(line.page),
                 format!(
@@ -14521,6 +14541,99 @@ fn url_keeps_original(text: &str) -> bool {
         .count();
     let all_letters = text.chars().filter(|ch| ch.is_ascii_alphabetic()).count();
     all_letters.saturating_sub(url_letters) <= 8
+}
+
+/// A paragraph that wraps from the bottom of the left column to the top of
+/// the right column can have one left-column baseline and one right-column
+/// baseline within 0.35 * size vertically. `ink_lines` merges those two
+/// lines into one `InkLine`, which would then trip `segment_crosses_column`
+/// and drop the whole paragraph as an overflow. When the segment already has
+/// at least two clean lines in each of two well-separated columns, split any
+/// merged baseline across the empty gutter so `layout_column_flow` can lay
+/// out both columns cleanly.
+fn split_two_column_ink<'a>(ink: &mut Vec<InkLine<'a>>, size: f32) {
+    if ink.len() < 4 {
+        return;
+    }
+    let size = size.max(1.0);
+    let substantial =
+        |line: &InkLine<'_>| line.right - line.left >= size * 8.0 && line.glyphs.len() >= 8;
+    let mut clusters: Vec<(f32, f32, usize)> = Vec::new();
+    for line in ink.iter().filter(|line| substantial(line)) {
+        if segment_crosses_column(&line.glyphs, &line.glyphs, size) {
+            continue;
+        }
+        let host = clusters.iter().position(|(l, r, _)| {
+            let overlap = r.min(line.right) - l.max(line.left);
+            overlap > size * 0.4 || (line.left - *l).abs() < size * 4.0
+        });
+        if let Some(host) = host {
+            let (l, r, count) = &mut clusters[host];
+            *l = l.min(line.left);
+            *r = r.max(line.right);
+            *count += 1;
+        } else {
+            clusters.push((line.left, line.right, 1));
+        }
+    }
+    if clusters.len() != 2 {
+        return;
+    }
+    clusters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (l0, l1, lc) = clusters[0];
+    let (r0, r1, rc) = clusters[1];
+    if lc < 2 || rc < 2 || r0 - l1 < size * 0.8 {
+        return;
+    }
+    let gutter_mid = (l1 + r0) * 0.5;
+    let mut changed = false;
+    let mut out: Vec<InkLine<'_>> = Vec::with_capacity(ink.len() + 2);
+    for line in std::mem::take(ink) {
+        if line.left < l1 && line.right > r0 {
+            let (mut left_gs, mut right_gs): (Vec<&'a Glyph>, Vec<&'a Glyph>) = line
+                .glyphs
+                .iter()
+                .copied()
+                .partition(|g| (g.bbox[0] + g.bbox[2]) * 0.5 < gutter_mid);
+            if !left_gs.is_empty() && !right_gs.is_empty() {
+                left_gs.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+                right_gs.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+                let make = |gs: Vec<&'a Glyph>| -> InkLine<'a> {
+                    let left = gs
+                        .iter()
+                        .map(|g| g.matrix[4].min(g.bbox[0]).min(g.bbox[2]))
+                        .fold(f32::MAX, f32::min);
+                    let right = gs
+                        .iter()
+                        .map(|g| g.matrix[4].max(g.bbox[0]).max(g.bbox[2]))
+                        .fold(left, f32::max);
+                    let y = gs[0].matrix[5];
+                    InkLine {
+                        glyphs: gs,
+                        y,
+                        left,
+                        right,
+                    }
+                };
+                let l_line = make(left_gs);
+                let r_line = make(right_gs);
+                if r_line.left - l_line.right >= size * 0.8
+                    && l_line.left >= l0 - size * 2.0
+                    && r_line.right <= r1 + size * 2.0
+                {
+                    out.push(r_line);
+                    out.push(l_line);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        out.push(line);
+    }
+    if changed {
+        out.sort_by(|a, b| b.y.total_cmp(&a.y));
+    }
+    *ink = out;
 }
 
 fn segment_crosses_column(glyphs: &[&Glyph], neighbors: &[&Glyph], size: f32) -> bool {
@@ -19473,6 +19586,7 @@ fn layout_segment(
         .iter()
         .map(|line| crate::segment::representative_size(&line.glyphs))
         .fold(1.0f32, f32::max);
+    split_two_column_ink(&mut ink, size0);
     if ink
         .iter()
         .any(|line| segment_crosses_column(&line.glyphs, glyphs, size0))
@@ -27963,7 +28077,14 @@ fn close_column_holes_with(
                         && x >= block.left - size
                         && x <= block.right + size
                 });
-                if grew && source_gap > 0.0 && drawn_gap < size * 0.85 && !blocked_below {
+                // A block that grew only pushes the following blocks in its
+                // own column. The next column keeps its source position.
+                if same_column
+                    && grew
+                    && source_gap > 0.0
+                    && drawn_gap < size * 0.85
+                    && !blocked_below
+                {
                     let want = source_gap.max(size * 1.05);
                     extra += drawn_gap - want;
                 }
@@ -56140,3 +56261,183 @@ mod stix_text_faces {
     }
 }
 
+
+#[cfg(test)]
+mod p1c_overlap_and_fallback_tests {
+    use super::*;
+
+    fn body_glyph(id: u32, x: f32, y: f32, size: f32, ch: &str) -> Glyph {
+        Glyph {
+            id,
+            page_index: 0,
+            unicode: ch.to_string(),
+            unmapped: false,
+            char_code: ch.as_bytes().to_vec(),
+            gid: None,
+            font_resource: "F1".to_string(),
+            font_name: "Times-Roman".to_string(),
+            font_object: None,
+            font_size: size,
+            matrix: [size, 0.0, 0.0, size, x, y],
+            bbox: [x, y - 1.0, x + size * 0.5, y + size * 0.8],
+            advance: [size * 0.5, 0.0],
+            fill_color: Color::gray(0.0),
+            stroke_color: Color::gray(0.0),
+            render_mode: 0,
+            invisible: false,
+            clipped: false,
+            clip_uncertain: false,
+            vertical: false,
+            disposition: Disposition::Pending,
+            source: GlyphSource {
+                kind: SourceKind::PageContent,
+                object_id: None,
+                stream_index: 0,
+                operator_index: 0,
+                byte_start: 0,
+                byte_end: 1,
+                resource_name: Some("F1".to_string()),
+            },
+        }
+    }
+
+    fn make_draw(page: u32, x: f32, y: f32, size: f32, text: &str, ids: Vec<u32>) -> Drawn {
+        let n = text.chars().count();
+        Drawn {
+            page,
+            x,
+            y,
+            size,
+            color: Color::gray(0.0),
+            cids: vec![1; n],
+            resource: "RPT0".to_string(),
+            skew: 0.0,
+            text: text.to_string(),
+            glyph_ids: ids,
+            widths: vec![size; n],
+            gaps: vec![0.0; n.saturating_sub(1)],
+            supers: vec![false; n],
+            sup_scale: 0.0,
+            sup_rise: 0.0,
+        }
+    }
+
+    #[test]
+    fn split_two_column_ink_separates_merged_baseline_in_two_column_paragraph() {
+        let mut glyphs = Vec::new();
+        let mut next_id = 1u32;
+        let mut push_line = |x0: f32, y: f32, text: &str| {
+            for (i, ch) in text.chars().enumerate() {
+                glyphs.push(body_glyph(next_id, x0 + i as f32 * 4.5, y, 9.0, &ch.to_string()));
+                next_id += 1;
+            }
+        };
+        // Left column: 3 lines (top line y=147.9 is within 0.35*9pt of right col y=145.5)
+        push_line(54.0, 147.9, "Private blockchain uses the same consensus");
+        push_line(54.0, 137.5, "protocol as Bitcoin does with parameters.");
+        push_line(54.0, 127.0, "In fact ninety percent of public systems.");
+        // Right column: 3 lines (bottom line y=145.5)
+        push_line(316.0, 166.4, "settings wherein nodes are authenticated.");
+        push_line(316.0, 155.9, "Although PoW is still useful in closed env");
+        push_line(316.0, 145.5, "to disrupt current practice in management.");
+
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let mut ink = ink_lines(&refs);
+        assert!(
+            ink.iter().any(|l| segment_crosses_column(&l.glyphs, &refs, 9.0)),
+            "precondition: ink_lines merges y=147.9 and y=145.5 across the gutter"
+        );
+        split_two_column_ink(&mut ink, 9.0);
+        assert!(
+            !ink.iter().any(|l| segment_crosses_column(&l.glyphs, &refs, 9.0)),
+            "split_two_column_ink must separate the merged baseline across the gutter"
+        );
+        assert_eq!(ink.len(), 6);
+    }
+
+    #[test]
+    fn a_grown_block_does_not_push_down_the_other_column() {
+        let glyphs = vec![
+            body_glyph(1, 54.0, 500.0, 10.0, "A"),
+            body_glyph(2, 54.0, 486.0, 10.0, "B"),
+            body_glyph(3, 320.0, 472.0, 10.0, "C"),
+            body_glyph(4, 320.0, 458.0, 10.0, "D"),
+        ];
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs,
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        let by_id = glyph_index(&extraction.glyphs);
+        let mut drawn = vec![
+            make_draw(0, 54.0, 500.0, 10.0, "第一段增长后的第一行", vec![1, 2]),
+            make_draw(0, 54.0, 486.0, 10.0, "第一段增长后的第二行", vec![1, 2]),
+            make_draw(0, 54.0, 470.0, 10.0, "第一段增长后的第三行", vec![1, 2]),
+            make_draw(0, 320.0, 468.0, 10.0, "下一段的第一行内容", vec![3, 4]),
+            make_draw(0, 320.0, 454.0, 10.0, "下一段的第二行内容", vec![3, 4]),
+        ];
+        let mut rules = Vec::new();
+        close_column_holes_with(&mut drawn, &extraction, &by_id, &mut rules);
+        assert_eq!(drawn[3].y, 468.0);
+        assert_eq!(drawn[4].y, 454.0);
+
+        // When the following block is in the same column, the grown block
+        // still pushes it down.
+        let mut extraction = extraction;
+        for glyph in &mut extraction.glyphs[2..] {
+            glyph.matrix[4] = 54.0;
+            glyph.bbox[0] = 54.0;
+            glyph.bbox[2] = 59.0;
+        }
+        drawn[3].x = 54.0;
+        drawn[4].x = 54.0;
+        drawn[3].y = 472.0;
+        drawn[4].y = 458.0;
+        close_column_holes_with(&mut drawn, &extraction, &by_id, &mut rules);
+        assert!(
+            drawn[3].y < 472.0 && drawn[3].y < drawn[2].y,
+            "same-column block was not pushed down: {} / {}",
+            drawn[2].y,
+            drawn[3].y
+        );
+    }
+
+    #[test]
+    fn a_line_crossing_two_columns_without_two_column_context_stays_rejected() {
+        let mut glyphs = Vec::new();
+        for row in 0..4 {
+            for i in 0..40 {
+                let x = if i < 20 {
+                    54.0 + i as f32 * 4.5
+                } else {
+                    320.0 + (i - 20) as f32 * 4.5
+                };
+                glyphs.push(body_glyph(
+                    (row * 40 + i + 1) as u32,
+                    x,
+                    500.0 - row as f32 * 14.0,
+                    9.0,
+                    "a",
+                ));
+            }
+        }
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let mut ink = ink_lines(&refs);
+        split_two_column_ink(&mut ink, 9.0);
+        assert_eq!(ink.len(), 4);
+        assert!(ink
+            .iter()
+            .all(|line| segment_crosses_column(&line.glyphs, &refs, 9.0)));
+    }
+
+    #[test]
+    fn figure_panel_audit_skips_numbered_body_items_and_unit_headers() {
+        assert!(is_figure_panel_audit_source("(d) Following vs. ignoring summaries"));
+        assert!(is_figure_panel_audit_source("(a) Varying alpha for CE loss"));
+        assert!(!is_figure_panel_audit_source("(2) Co-execution interference."));
+        assert!(!is_figure_panel_audit_source("(ms) Model Meas."));
+    }
+
+}
