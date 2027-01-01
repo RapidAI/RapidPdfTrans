@@ -39,6 +39,9 @@ pub struct LlmTranslator {
     phase: Mutex<Arc<Mutex<String>>>,
     /// Successful `(system, user)` replies. Errors are not stored.
     cache: Mutex<HashMap<(String, String), String>>,
+    /// Consecutive connect/network failures, shared by every worker that
+    /// uses this client.
+    breaker: Mutex<ConnectBreaker>,
 }
 
 impl std::fmt::Debug for LlmTranslator {
@@ -196,6 +199,7 @@ impl LlmTranslator {
             retries: Mutex::new(Arc::new(AtomicUsize::new(0))),
             phase: Mutex::new(Arc::new(Mutex::new(String::new()))),
             cache: Mutex::new(HashMap::new()),
+            breaker: Mutex::new(ConnectBreaker::default()),
         })
     }
 
@@ -260,17 +264,20 @@ impl Translator for LlmTranslator {
             if self.segment_budget_expired() {
                 return Err(Error::Translate("timeout: segment".into()));
             }
+            self.wait_for_network();
             if attempt > 0 && started.elapsed() >= call_limit {
                 return Err(last.unwrap_or_else(|| Error::Translate("timeout: segment".into())));
             }
             match self.complete_once(system, user) {
                 Ok(text) => {
+                    self.note_network(false);
                     if let Ok(mut guard) = self.cache.lock() {
                         guard.insert(key, text.clone());
                     }
                     return Ok(text);
                 }
                 Err(err) if request_retryable(&err) && attempt < 3 => {
+                    self.note_network(transport_outage(&err.to_string()));
                     if self.segment_budget_expired() || started.elapsed() + delay >= call_limit {
                         return Err(err);
                     }
@@ -282,10 +289,117 @@ impl Translator for LlmTranslator {
                     delay *= 2;
                     last = Some(err);
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    self.note_network(transport_outage(&err.to_string()));
+                    return Err(err);
+                }
             }
         }
         Err(last.unwrap_or_else(|| Error::Translate("LLM request failed".into())))
+    }
+}
+
+
+/// Consecutive connect/network failures before every worker cools down.
+const BREAKER_TRIP: u32 = 3;
+/// First cooldown; it doubles on each further failure while the endpoint
+/// stays unreachable, up to the cap.
+const COOLDOWN_BASE: Duration = Duration::from_secs(2);
+const COOLDOWN_CAP: Duration = Duration::from_secs(15);
+
+/// Shared across worker threads. When the gateway stops accepting
+/// connections, concurrent workers used to keep retrying at once, and each
+/// failed batch was split into single-segment calls. After
+/// `BREAKER_TRIP` connect/network failures in a row, workers wait out a
+/// short, bounded cooldown together instead. Any reply from the server
+/// (even an HTTP error) shows the network is back and resets the count.
+#[derive(Debug, Default)]
+struct ConnectBreaker {
+    consecutive: u32,
+    /// Cooldowns started since the last success; sets the next length.
+    trips: u32,
+    cool_until: Option<Instant>,
+}
+
+impl ConnectBreaker {
+    fn cooldown(&self) -> Duration {
+        COOLDOWN_BASE
+            .saturating_mul(1u32 << self.trips.min(4))
+            .min(COOLDOWN_CAP)
+    }
+
+    /// How long a caller must wait before it may send, if at all.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.cool_until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    /// Record one attempt. `outage` is true only for connect/network failures.
+    fn note(&mut self, outage: bool, now: Instant) {
+        if !outage {
+            *self = Self::default();
+            return;
+        }
+        self.consecutive += 1;
+        if self.consecutive >= BREAKER_TRIP && self.remaining(now).is_none() {
+            self.cool_until = Some(now + self.cooldown());
+            self.trips += 1;
+            // Count again from zero so the next cooldown needs another run
+            // of failures rather than firing on every later failure.
+            self.consecutive = 0;
+        }
+    }
+}
+
+/// The request never reached the server or lost the connection: a connect,
+/// resolve, or socket failure. A timeout while waiting for the model's
+/// reply is not an outage, and neither is any HTTP status.
+pub(crate) fn transport_outage(msg: &str) -> bool {
+    let msg = msg.to_ascii_lowercase();
+    msg.contains("timeout: tcp connect")
+        || msg.contains("timeout: resolve")
+        || msg.contains("connection failed")
+        || msg.contains("host not found")
+        || msg.contains("connection refused")
+        || msg.contains("network is unreachable")
+        || msg.contains("no route to host")
+        || connection_dropped(&msg)
+}
+
+impl LlmTranslator {
+    /// Pause while the shared cooldown runs. The wait ends early when this
+    /// segment's budget is spent, so a cooldown never outlives the budget.
+    fn wait_for_network(&self) {
+        loop {
+            let left = self
+                .breaker
+                .lock()
+                .ok()
+                .and_then(|state| state.remaining(Instant::now()));
+            let Some(left) = left else {
+                return;
+            };
+            if self.segment_budget_expired() {
+                return;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    fn note_network(&self, outage: bool) {
+        if let Ok(mut state) = self.breaker.lock() {
+            let before = state.cool_until;
+            state.note(outage, Instant::now());
+            if outage && state.cool_until != before {
+                if let Some(until) = state.cool_until {
+                    eprintln!(
+                        "rpt: network: connect failures in a row; pausing requests for {}s",
+                        until.saturating_duration_since(Instant::now()).as_secs() + 1
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -396,14 +510,32 @@ impl LlmTranslator {
     }
 }
 
+/// Seconds a TCP connect (and the DNS lookup before it) may take before the
+/// attempt fails. A stalled connect used to sit for the whole request
+/// timeout (60 s by default), and the watchdog logged it as stuck in
+/// connect. RPT_CONNECT_TIMEOUT_SECS overrides the default.
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
+
+/// The connect budget: short by default, never longer than the request
+/// timeout. Waiting for the model (response headers and body) keeps the
+/// full request timeout.
+pub(crate) fn connect_timeout_for(timeout: Duration) -> Duration {
+    let secs = std::env::var("RPT_CONNECT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+    Duration::from_secs(secs).min(timeout).max(Duration::from_millis(1))
+}
+
 /// One budget for the whole call and for each phase. `timeout_global` alone
 /// does not start the resolver watchdog, and a body that trickles can outlive
 /// a header timeout. Connect covers the TCP socket and the TLS handshake.
 pub(crate) fn deadline_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
-        .timeout_resolve(Some(timeout))
-        .timeout_connect(Some(timeout))
+        .timeout_resolve(Some(connect_timeout_for(timeout)))
+        .timeout_connect(Some(connect_timeout_for(timeout)))
         .timeout_send_request(Some(timeout))
         .timeout_send_body(Some(timeout))
         .timeout_recv_response(Some(timeout))
@@ -525,6 +657,9 @@ fn status_message(status: u16, body: &str) -> String {
 fn http_error(err: ureq::Error, api_key: &str) -> Error {
     let msg = match err {
         ureq::Error::StatusCode(code) => format!("LLM HTTP status {code}"),
+        // Named apart from the thread deadline's timeout label, which
+        // also covers waiting for the model's response headers.
+        ureq::Error::Timeout(ureq::Timeout::Connect) => "timeout: tcp connect".to_string(),
         other => other.to_string(),
     };
     Error::Translate(scrub_secrets(&msg, api_key))
@@ -614,6 +749,164 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
+
+    /// A server that drops its first N connections, then answers every
+    /// request with a normal chat reply. Counts accepted connections.
+    fn flaky_server(drop_first: usize) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = read_request(&mut stream);
+                    if n < drop_first {
+                        return;
+                    }
+                    let body = r#"{"choices":[{"message":{"content":"pong"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK
+Content-Type: application/json
+Content-Length: {}
+Connection: close
+
+{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), accepted)
+    }
+
+    fn client_for(base: &str, timeout_secs: u64) -> LlmTranslator {
+        let opts = TranslateOptions {
+            base_url: Some(base.to_string()),
+            timeout_secs,
+            ..TranslateOptions::default()
+        };
+        LlmTranslator::with_key(&opts, "k").unwrap()
+    }
+
+    #[test]
+    fn the_connect_timeout_is_short_and_bounded_by_the_request_timeout() {
+        assert_eq!(connect_timeout_for(Duration::from_secs(60)), Duration::from_secs(15));
+        assert_eq!(connect_timeout_for(Duration::from_secs(5)), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_stalled_tcp_connect_fails_at_the_short_connect_timeout() {
+        // 192.0.2.0/24 is TEST-NET-1: SYNs are dropped, so the connect stalls.
+        let client = client_for("http://192.0.2.1:9/v1", 60);
+        let started = Instant::now();
+        let err = client.complete_once("sys", "user").unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(transport_outage(&err.to_string()), "{err}");
+        assert!(
+            elapsed >= Duration::from_secs(14) && elapsed < Duration::from_secs(30),
+            "connect should fail near 15s, not the 60s request timeout: {elapsed:?} ({err})"
+        );
+    }
+
+    #[test]
+    fn only_connect_and_network_failures_count_as_an_outage() {
+        for msg in [
+            "timeout: tcp connect",
+            "timeout: resolve",
+            "connection failed",
+            "host not found",
+            "io: Connection refused (os error 111)",
+            "io: unexpected end of file",
+        ] {
+            assert!(transport_outage(msg), "{msg}");
+        }
+        for msg in [
+            "timeout: connect",
+            "timeout: global",
+            "timeout: receive response",
+            "timeout: segment",
+            "LLM HTTP status 503",
+            "invalid translation JSON",
+            "LLM reply too long for its source (finish_reason length)",
+        ] {
+            assert!(!transport_outage(msg), "{msg}");
+        }
+    }
+
+    #[test]
+    fn the_breaker_cools_down_after_three_failures_backs_off_and_resets() {
+        let mut breaker = ConnectBreaker::default();
+        let t0 = Instant::now();
+        breaker.note(true, t0);
+        breaker.note(false, t0); // any server reply resets the run
+        breaker.note(true, t0);
+        breaker.note(true, t0);
+        assert!(breaker.remaining(t0).is_none());
+        breaker.note(true, t0);
+        assert_eq!(breaker.remaining(t0), Some(Duration::from_secs(2)));
+        let t1 = t0 + Duration::from_secs(2);
+        assert!(breaker.remaining(t1).is_none());
+        for _ in 0..3 {
+            breaker.note(true, t1);
+        }
+        assert_eq!(breaker.remaining(t1), Some(Duration::from_secs(4)));
+        let mut t = t1 + Duration::from_secs(4);
+        for expect in [8, 15, 15] {
+            for _ in 0..3 {
+                breaker.note(true, t);
+            }
+            assert_eq!(breaker.remaining(t), Some(Duration::from_secs(expect)));
+            t += Duration::from_secs(expect);
+        }
+        breaker.note(false, t);
+        assert!(breaker.remaining(t).is_none());
+        for _ in 0..3 {
+            breaker.note(true, t);
+        }
+        assert_eq!(breaker.remaining(t), Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn consecutive_connect_failures_pause_every_worker_until_a_reply_resets() {
+        let (base, accepted) = flaky_server(3);
+        let client = Arc::new(client_for(&base, 20));
+        // Three workers fail to get a reply at the same time.
+        thread::scope(|scope| {
+            for i in 0..3 {
+                let client = client.clone();
+                scope.spawn(move || {
+                    let err = client.complete_once("sys", &format!("user {i}")).unwrap_err();
+                    assert!(transport_outage(&err.to_string()), "{err}");
+                    client.note_network(true);
+                });
+            }
+        });
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        // The shared cooldown holds the next call, from any thread, for ~2s.
+        let started = Instant::now();
+        let reply = client.complete("sys", "after cooldown").unwrap();
+        let waited = started.elapsed();
+        assert_eq!(reply, "pong");
+        assert!(
+            waited >= Duration::from_millis(1800) && waited < Duration::from_secs(10),
+            "expected a ~2s shared cooldown, waited {waited:?}"
+        );
+        // The success reset the breaker: two more drops do not pause.
+        let (base, _) = flaky_server(usize::MAX);
+        let fresh = client_for(&base, 20);
+        for i in 0..2 {
+            assert!(fresh.complete_once("sys", &format!("drop {i}")).is_err());
+            fresh.note_network(true);
+        }
+        let started = Instant::now();
+        fresh.wait_for_network();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 
     #[test]
     fn a_peer_disconnect_counts_as_a_dropped_connection() {

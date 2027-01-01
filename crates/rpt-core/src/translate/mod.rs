@@ -675,6 +675,7 @@ pub fn translate_extraction(
     )?;
     let rendered = dispatched.rendered;
     let failed = dispatched.failed;
+    let mut outage = dispatched.outage;
     // Workers publish by segment index. A later echo must not replace a
     // translation that already landed on that paragraph.
     apply_rendered(&segments, &mut translated, &mut cache, rendered);
@@ -693,6 +694,9 @@ pub fn translate_extraction(
         // the gateway still refused (`HTTP 400`) are kept as source; the
         // whole batch used to be dropped with them.
         apply_rendered(&segments, &mut translated, &mut cache, part.done);
+        if part.outage {
+            outage.extend(part.failed.iter().copied());
+        }
         let outcome: Result<()> = match part.error {
             Some(err) if !part.failed.is_empty() => Err(err),
             _ => Ok(()),
@@ -783,6 +787,8 @@ pub fn translate_extraction(
             &mut calls,
             &progress,
             round,
+            &mut outage,
+            &shielded,
         );
         if improved == 0 && calls == before {
             break;
@@ -1416,6 +1422,8 @@ struct BatchDispatch {
     rendered: Vec<(usize, String)>,
     /// Batches whose request failed. Their paragraphs are not in `rendered`.
     failed: Vec<Vec<usize>>,
+    /// Paragraphs whose batch failed on a connect/network outage.
+    outage: HashSet<usize>,
 }
 
 /// Run each batch on a worker. `jobs == 1` stays on this thread, in order.
@@ -1436,11 +1444,13 @@ fn dispatch_batches(
         return Ok(BatchDispatch {
             rendered: Vec::new(),
             failed: Vec::new(),
+            outage: HashSet::default(),
         });
     }
     if jobs <= 1 {
         let mut rendered = Vec::new();
         let mut failed = Vec::new();
+        let mut outage = HashSet::default();
         for batch in batches {
             let _watch = progress.watch(segments, batch);
             let before = *calls;
@@ -1449,6 +1459,9 @@ fn dispatch_batches(
             translator.clear_segment_budget();
             append_checkpoint(segments, &part.done);
             rendered.extend(part.done);
+            if part.outage {
+                outage.extend(part.failed.iter().copied());
+            }
             if part.failed.is_empty() {
                 progress.finish_batch(
                     &batch_pages(segments, batch),
@@ -1459,7 +1472,11 @@ fn dispatch_batches(
                 failed.push(part.failed);
             }
         }
-        return Ok(BatchDispatch { rendered, failed });
+        return Ok(BatchDispatch {
+            rendered,
+            failed,
+            outage,
+        });
     }
 
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1467,6 +1484,7 @@ fn dispatch_batches(
     // One slot per segment. Workers write only the indexes in their batch.
     let slots = std::sync::Mutex::new(vec![None; segments.len()]);
     let failed = std::sync::Mutex::new(Vec::new());
+    let outage = std::sync::Mutex::new(HashSet::default());
     let workers = jobs.min(batches.len());
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -1497,6 +1515,11 @@ fn dispatch_batches(
                 } else {
                     progress.add_calls(local_calls);
                     // Keep going. Other workers still own other paragraphs.
+                    if part.outage {
+                        if let Ok(mut guard) = outage.lock() {
+                            guard.extend(part.failed.iter().copied());
+                        }
+                    }
                     if let Ok(mut guard) = failed.lock() {
                         guard.push(part.failed);
                     }
@@ -1524,12 +1547,19 @@ fn dispatch_batches(
     let failed = failed
         .into_inner()
         .map_err(|_| Error::Translate("translation worker lock poisoned".into()))?;
+    let outage = outage
+        .into_inner()
+        .map_err(|_| Error::Translate("translation worker lock poisoned".into()))?;
     let rendered = slots
         .into_iter()
         .enumerate()
         .filter_map(|(index, text)| text.map(|text| (index, text)))
         .collect();
-    Ok(BatchDispatch { rendered, failed })
+    Ok(BatchDispatch {
+        rendered,
+        failed,
+        outage,
+    })
 }
 
 fn prefer_translation(source: &str, previous: Option<String>, next: String) -> String {
@@ -1577,6 +1607,8 @@ fn retry_english_leftovers(
     calls: &mut usize,
     progress: &progress::Progress,
     round: usize,
+    outage: &mut HashSet<usize>,
+    shielded: &[protect::Shielded],
 ) -> usize {
     let budget = leftover_budget(opts, round);
     let pending: Vec<usize> = translated
@@ -1597,6 +1629,38 @@ fn retry_english_leftovers(
         return 0;
     }
     let pending_ids = pending.clone();
+    // Paragraphs lost to a connect/network outage are asked again as whole
+    // batches, not one by one: while the gateway is unreachable, single
+    // calls fail the same way and only multiply the requests.
+    let (outage_pending, pending): (Vec<usize>, Vec<usize>) =
+        pending.into_iter().partition(|index| outage.contains(index));
+    let mut improved_outage = Vec::new();
+    if !outage_pending.is_empty() {
+        for batch in outage_pending.chunks(opts.batch_size.max(1)) {
+            if translator.segment_budget_expired() {
+                break;
+            }
+            let _watch = progress.watch(segments, batch);
+            let before = *calls;
+            translator.arm_segment_budget(budget);
+            let part = translate_batch_parts(segments, shielded, batch, opts, translator, calls);
+            translator.clear_segment_budget();
+            progress.add_calls((*calls).saturating_sub(before));
+            for &index in &part.failed {
+                if !part.outage {
+                    outage.remove(&index);
+                }
+            }
+            for (index, text) in part.done {
+                if !needs_english_retry(&segments[index].text, &text)
+                    || request_failed.contains(&index)
+                {
+                    improved_outage.push((index, text));
+                }
+                outage.remove(&index);
+            }
+        }
+    }
     let improved = if jobs <= 1 || pending.len() == 1 {
         let mut improved = Vec::new();
         for index in pending {
@@ -1653,6 +1717,8 @@ fn retry_english_leftovers(
         *calls += call_count.load(std::sync::atomic::Ordering::SeqCst);
         improved.into_inner().unwrap_or_default()
     };
+    let mut improved = improved;
+    improved.extend(improved_outage);
     let count = improved.len();
     for (index, _) in &improved {
         request_failed.remove(index);
@@ -1710,6 +1776,8 @@ struct BatchPart {
     done: Vec<(usize, String)>,
     failed: Vec<usize>,
     error: Option<Error>,
+    /// The batch failed because the request never reached the gateway.
+    outage: bool,
 }
 
 impl BatchPart {
@@ -1718,6 +1786,7 @@ impl BatchPart {
             done,
             failed: Vec::new(),
             error: None,
+            outage: false,
         }
     }
 
@@ -1726,6 +1795,7 @@ impl BatchPart {
             done: Vec::new(),
             failed: indexes.to_vec(),
             error: Some(err),
+            outage: false,
         }
     }
 }
@@ -1751,6 +1821,14 @@ fn translate_batch_parts(
             translator,
             calls,
         ))),
+        // The request never reached the gateway. Halves, single retries,
+        // and sentence calls would fail the same way and multiply the
+        // requests against an endpoint that is already unreachable, so the
+        // batch fails whole and the later passes ask for it again.
+        Err(err) if llm::transport_outage(&err.to_string()) => BatchPart {
+            outage: true,
+            ..BatchPart::failed(indexes, err)
+        },
         Err(err) if recoverable(&err) && indexes.len() > 1 => {
             // A half that translated is kept even when the other half fails.
             // Dropping it sent the whole batch back for a second, slower pass.
@@ -1762,6 +1840,7 @@ fn translate_batch_parts(
             left.done.extend(right.done);
             left.failed.extend(right.failed);
             left.error = left.error.or(right.error);
+            left.outage = left.outage || right.outage;
             left
         }
         Err(err) if recoverable(&err) => {
@@ -7253,6 +7332,70 @@ mod tests {
                 "translation JSON has no translations array".into(),
             ))
         }
+    }
+
+    struct CountingFailures {
+        error: &'static str,
+        calls: AtomicUsize,
+        /// Calls whose payload held exactly one segment.
+        singles: AtomicUsize,
+    }
+
+    impl Translator for CountingFailures {
+        fn complete(&self, _system: &str, user: &str) -> Result<String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if user.matches("\"id\":").count() <= 1 {
+                self.singles.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(Error::Translate(self.error.into()))
+        }
+    }
+
+    fn count_failure_calls(error: &'static str) -> (usize, usize, usize) {
+        let lines = [
+            "Alpha paragraph describes the first method in detail.",
+            "Beta paragraph describes the second method in detail.",
+            "Gamma paragraph describes the third method in detail.",
+            "Delta paragraph describes the fourth method in detail.",
+            "Epsilon paragraph describes the fifth method in detail.",
+            "Zeta paragraph describes the sixth method in detail.",
+        ];
+        let mut ex = extraction_from_lines(&lines);
+        let translator = CountingFailures {
+            error,
+            calls: AtomicUsize::new(0),
+            singles: AtomicUsize::new(0),
+        };
+        let opts = TranslateOptions {
+            jobs: 1,
+            ..TranslateOptions::default()
+        };
+        let report = translate_extraction(&mut ex, &opts, &translator).unwrap();
+        (
+            translator.calls.load(Ordering::SeqCst),
+            translator.singles.load(Ordering::SeqCst),
+            report.calls,
+        )
+    }
+
+    #[test]
+    fn a_network_outage_does_not_split_the_batch_into_single_calls() {
+        for error in [
+            "timeout: tcp connect",
+            "io: Connection refused (os error 111)",
+            "io: unexpected end of file",
+        ] {
+            let (calls, singles, _) = count_failure_calls(error);
+            eprintln!("OUTAGE {error}: calls={calls} singles={singles}");
+            assert_eq!(singles, 0, "{error}: outage fanned out into {singles} single calls");
+        }
+    }
+
+    #[test]
+    fn a_parse_error_still_splits_the_batch_into_single_calls() {
+        let (calls, singles, _) = count_failure_calls("invalid translation JSON");
+        eprintln!("PARSE calls={calls} singles={singles}");
+        assert!(singles >= 6, "parse error should split: calls={calls} singles={singles}");
     }
 
     #[test]
