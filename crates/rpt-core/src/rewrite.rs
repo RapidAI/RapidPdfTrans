@@ -1529,6 +1529,13 @@ fn rewrite_translation_once(
     carry_touching_delimiters(extraction, &mut listing_shifts, &mut stack_shifts);
     carry_hanging_operators(extraction, &mut listing_shifts, &mut stack_shifts);
     follow_display_rows(&drawn, extraction, &mut stack_shifts);
+    carry_display_formula_fragments(
+        &drawn,
+        extraction,
+        &mut listing_shifts,
+        &mut stack_shifts,
+        &succeeded,
+    );
     // A table row that moved as a listing can also sit in a stack shift.
     // Both passes wrote the glyph, so `n = 10` was painted twice.
     let listed: HashSet<u32> = listing_shifts
@@ -3045,7 +3052,9 @@ fn math_block_segments(
         // A display equation is a seed. A paragraph that also contains a
         // stack is still that paragraph: seeding it kept the whole column
         // in English (`This result represents…` under the proof).
-        if span.structural && span.letters <= 120 && !segment.translated.contains('⟦') {
+        if (span.structural && span.letters <= 120 && !segment.translated.contains('⟦'))
+            || is_underbrace_caption(&glyphs, extraction)
+        {
             seeds.push(index);
         }
         spans.push(Some(span));
@@ -3089,6 +3098,116 @@ fn math_block_segments(
             !numbered_heading_line(&segment.source, &glyphs)
         })
         .collect()
+}
+
+struct Underbrace {
+    page: u32,
+    left: f32,
+    right: f32,
+    y: f32,
+    size: f32,
+    ids: Vec<u32>,
+}
+
+impl Underbrace {
+    fn contains_caption(&self, g: &Glyph) -> bool {
+        let (x0, x1) = formula_glyph_span(g);
+        g.page_index == self.page
+            && !g.invisible
+            && g.font_size <= self.size * 0.78
+            && self.y - g.matrix[5] > g.font_size * 0.3
+            && self.y - g.matrix[5] <= self.size * 1.35
+            && x0 >= self.left - 1.0
+            && x1 <= self.right + 1.0
+    }
+}
+
+/// Horizontal underbraces assembled from Computer Modern extension glyphs:
+/// left end (124), middle pieces (122, 123), and right end (125).
+fn underbraces(extraction: &Extraction) -> Vec<Underbrace> {
+    let mut pieces: Vec<&Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|g| {
+            !g.invisible
+                && !g.sideways()
+                && (g.unicode.trim() == "⏟"
+                    || (contains_ascii_upper(&g.font_name, "CMEX")
+                        && matches!(g.char_code.as_slice(), [122..=125])))
+        })
+        .collect();
+    pieces.sort_by(|a, b| {
+        a.page_index
+            .cmp(&b.page_index)
+            .then(a.matrix[4].total_cmp(&b.matrix[4]))
+    });
+    let mut result = Vec::new();
+    for left in pieces.iter().copied() {
+        if left.unicode.trim() == "⏟" {
+            let (x0, x1) = formula_glyph_span(left);
+            result.push(Underbrace {
+                page: left.page_index,
+                left: x0,
+                right: x1,
+                y: left.matrix[5],
+                size: left.font_size,
+                ids: vec![left.id],
+            });
+            continue;
+        }
+        if left.char_code.as_slice() != [124] {
+            continue;
+        }
+        let mut group = vec![left.id];
+        for right in pieces.iter().copied() {
+            if right.page_index != left.page_index
+                || right.matrix[4] <= left.matrix[4]
+                || (right.matrix[5] - left.matrix[5]).abs() > 0.6
+            {
+                continue;
+            }
+            if right.char_code.as_slice() == [124] || right.unicode.trim() == "⏟" {
+                break;
+            }
+            group.push(right.id);
+            if right.char_code.as_slice() == [125] {
+                result.push(Underbrace {
+                    page: left.page_index,
+                    left: formula_glyph_span(left).0,
+                    right: formula_glyph_span(right).1,
+                    y: left.matrix[5],
+                    size: left.font_size,
+                    ids: group.clone(),
+                });
+                break;
+            }
+        }
+    }
+    result
+}
+
+/// A script-sized caption directly beneath a horizontal underbrace stays in
+/// the original language together with its display equation.
+fn is_underbrace_caption(glyphs: &[&Glyph], extraction: &Extraction) -> bool {
+    if glyphs.is_empty() || glyphs.len() > 48 {
+        return false;
+    }
+    let first = glyphs[0];
+    if !extraction.glyphs.iter().any(|g| {
+        g.page_index == first.page_index
+            && (g.unicode.trim() == "⏟"
+                || (contains_ascii_upper(&g.font_name, "CMEX")
+                    && matches!(g.char_code.as_slice(), [124])))
+    }) {
+        return false;
+    }
+    let max_size = glyphs.iter().map(|g| g.font_size).fold(0.0f32, f32::max);
+    let min_y = glyphs.iter().map(|g| g.matrix[5]).fold(f32::MAX, f32::min);
+    let max_y = glyphs.iter().map(|g| g.matrix[5]).fold(f32::MIN, f32::max);
+    max_y - min_y <= max_size * 0.6
+        && underbraces(extraction)
+            .iter()
+            .any(|b| glyphs.iter().all(|g| b.contains_caption(*g)))
 }
 
 struct ConnectiveStamp {
@@ -3505,7 +3624,14 @@ fn pack_connective_stamps(
                 continue;
             }
             let gy = glyph.matrix[5];
-            if gy > y + size * 0.4 || gy < y - size * 0.85 {
+            let script_or_math =
+                glyph.font_size <= size * 0.85 || is_math_font(&glyph.font_name);
+            let upper_limit = if script_or_math {
+                y + size * 0.68
+            } else {
+                y + size * 0.4
+            };
+            if gy > upper_limit || gy < y - size * 0.85 {
                 continue;
             }
             if glyph.matrix[4] >= column_end - 0.5 {
@@ -30451,6 +30577,9 @@ fn shift_formula_rules(
     }
     let by_id = glyph_index(&extraction.glyphs);
     let mut pending: HashMap<ObjectId, Vec<FormulaBox>> = HashMap::default();
+    let mut brace_rules: HashMap<ObjectId, Vec<FormulaBox>> = HashMap::default();
+    let mut form_ctms: HashMap<ObjectId, FormMtx> = HashMap::default();
+    let braces = underbraces(extraction);
     for shift in shifts {
         if shift.dx.abs() < 0.3 && shift.dy.abs() < 0.3 {
             continue;
@@ -30480,6 +30609,37 @@ fn shift_formula_rules(
                 streams.insert(span.object_id);
             }
         }
+        // Underbrace rules follow the shift that moved the brace glyphs.
+        // Later shifts in rule_shifts are listing shifts, which take priority.
+        for brace in braces.iter().filter(|b| b.page == shift.page) {
+            if !brace.ids.iter().all(|id| shift.ids.contains(id)) {
+                continue;
+            }
+            let Some(&first) = brace.ids.first() else { continue; };
+            let Some(&at) = by_id.get(&first) else { continue; };
+            let glyph = &extraction.glyphs[at];
+            let Some(span) = span_of(&glyph.source) else { continue; };
+            let entries = brace_rules.entry(span.object_id).or_default();
+            let rule = (
+                brace.left,
+                brace.y - 0.5,
+                brace.right,
+                brace.y + brace.size * 0.3,
+                shift.dx,
+                shift.dy,
+            );
+            entries.retain(|r| !(r.0 == rule.0 && r.1 == rule.1 && r.2 == rule.2));
+            entries.push(rule);
+            if matches!(glyph.source.kind, crate::glyph::SourceKind::FormXObject)
+                && !form_ctms.contains_key(&span.object_id)
+            {
+                if let Some(name) = glyph.source.resource_name.as_deref() {
+                    if let Some(mtx) = resolve_form_ctm(doc, glyph.page_index, name, span.object_id) {
+                        form_ctms.insert(span.object_id, mtx);
+                    }
+                }
+            }
+        }
         if count == 0 || !x0.is_finite() {
             continue;
         }
@@ -30504,7 +30664,13 @@ fn shift_formula_rules(
         let Ok(mut bytes) = stream.decompressed_content() else {
             continue;
         };
-        if !shift_hairlines(&mut bytes, &boxes, &[]) {
+        let before = brace_rules.contains_key(&id).then(|| bytes.clone());
+        let mut changed = shift_hairlines(&mut bytes, &boxes, &[]);
+        if let (Some(before), Some(rules)) = (before, brace_rules.get(&id)) {
+            let init = form_ctms.get(&id).copied().unwrap_or_else(form_ident);
+            changed |= shift_underbrace_rules(&mut bytes, &before, rules, init);
+        }
+        if !changed {
             continue;
         }
         let Ok(object) = doc.get_object_mut(id) else {
@@ -30598,6 +30764,146 @@ struct HairPt {
 struct HairSub {
     pts: Vec<HairPt>,
     curved: bool,
+}
+
+/// Find the placement CTM of a Form XObject invoked on this page.
+fn resolve_form_ctm(
+    doc: &Document,
+    page_index: u32,
+    resource_name: &str,
+    form_id: ObjectId,
+) -> Option<FormMtx> {
+    let page_id = *doc.get_pages().get(&(page_index + 1))?;
+    let content = doc.get_page_content(page_id);
+    let mut ctm = form_ident();
+    let mut stack: Vec<FormMtx> = Vec::new();
+    let mut nums: Vec<f32> = Vec::new();
+    let mut last_name: Option<String> = None;
+    let target = resource_name.as_bytes();
+    let mut i = 0usize;
+    let n = content.len();
+    while i < n {
+        let b = content[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < n && content[i] != b'\n' && content[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            while i < n && depth > 0 {
+                if content[i] == b'\\' {
+                    i = (i + 2).min(n);
+                    continue;
+                }
+                if content[i] == b'(' {
+                    depth += 1;
+                } else if content[i] == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' {
+            i += 1;
+            let start = i;
+            while i < n
+                && !content[i].is_ascii_whitespace()
+                && !matches!(content[i], b'/' | b'[' | b']' | b'(' | b')' | b'<' | b'>' | b'%')
+            {
+                i += 1;
+            }
+            last_name = Some(String::from_utf8_lossy(&content[start..i]).into_owned());
+            continue;
+        }
+        if b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.') {
+            let start = i;
+            i += 1;
+            while i < n && (content[i].is_ascii_digit() || content[i] == b'.') {
+                i += 1;
+            }
+            if let Ok(v) = std::str::from_utf8(&content[start..i])
+                .unwrap_or("")
+                .parse::<f32>()
+            {
+                nums.push(v);
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() {
+            let start = i;
+            while i < n && content[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            match &content[start..i] {
+                b"q" => stack.push(ctm),
+                b"Q" => {
+                    if let Some(prev) = stack.pop() {
+                        ctm = prev;
+                    }
+                }
+                b"cm" if nums.len() >= 6 => {
+                    let m = &nums[nums.len() - 6..];
+                    ctm = form_concat(
+                        ctm,
+                        FormMtx {
+                            a: m[0],
+                            b: m[1],
+                            c: m[2],
+                            d: m[3],
+                            e: m[4],
+                            f: m[5],
+                        },
+                    );
+                }
+                b"Do" => {
+                    if last_name.as_deref().map(str::as_bytes) == Some(target) {
+                        let mut out = ctm;
+                        if let Ok(stream) = doc.get_object(form_id).and_then(|o| o.as_stream()) {
+                            if let Ok(arr) = stream.dict.get(b"Matrix").and_then(|o| o.as_array()) {
+                                if arr.len() == 6 {
+                                    let vals: Vec<f32> = arr
+                                        .iter()
+                                        .filter_map(|o| {
+                                            o.as_float()
+                                                .ok()
+                                                .or_else(|| o.as_i64().ok().map(|v| v as f32))
+                                        })
+                                        .collect();
+                                    if vals.len() == 6 {
+                                        out = form_concat(
+                                            out,
+                                            FormMtx {
+                                                a: vals[0],
+                                                b: vals[1],
+                                                c: vals[2],
+                                                d: vals[3],
+                                                e: vals[4],
+                                                f: vals[5],
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        return Some(out);
+                    }
+                }
+                _ => {}
+            }
+            nums.clear();
+            continue;
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Move hairline rules that sit on a shifted formula. Numbers keep their
@@ -30795,6 +31101,102 @@ fn shift_hairlines(
         };
         changed |= splice_fitted_number(bytes, first.0, first.1);
         changed |= splice_fitted_number(bytes, second.0, second.1);
+    }
+    changed
+}
+
+/// Move only the horizontal rectangles that connect the pieces of a detected
+/// underbrace. The original rule pass remains responsible for other paths.
+fn shift_underbrace_rules(bytes: &mut Vec<u8>, before: &[u8], rules: &[FormulaBox], init: FormMtx) -> bool {
+    if rules.is_empty() || !form_upright(init) {
+        return false;
+    }
+    let tokens = content_tokens(before);
+    let mut ctm = init;
+    let mut stack = Vec::new();
+    let mut nums: Vec<(usize, usize, f32)> = Vec::new();
+    let mut edits: Vec<((usize, usize), f32)> = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        match &token.kind {
+            ContentTokKind::Number(value) => nums.push((token.start, token.end, *value)),
+            ContentTokKind::Operator(op) => {
+                match *op {
+                    "q" => stack.push(ctm),
+                    "Q" => {
+                        if let Some(prev) = stack.pop() {
+                            ctm = prev;
+                        }
+                    }
+                    "cm" if nums.len() >= 6 => {
+                        let m = &nums[nums.len() - 6..];
+                        ctm = form_concat(ctm, FormMtx {
+                            a: m[0].2, b: m[1].2, c: m[2].2,
+                            d: m[3].2, e: m[4].2, f: m[5].2,
+                        });
+                    }
+                    "re" if nums.len() >= 4 && form_upright(ctm) => {
+                        let n = &nums[nums.len() - 4..];
+                        let p0 = form_map(ctm, n[0].2, n[1].2);
+                        let p1 = form_map(ctm, n[0].2 + n[2].2, n[1].2 + n[3].2);
+                        let left = p0.0.min(p1.0);
+                        let right = p0.0.max(p1.0);
+                        let mid = (p0.1 + p1.1) * 0.5;
+                        let painted = tokens.get(index + 1).is_some_and(|t| {
+                            matches!(&t.kind, ContentTokKind::Operator("f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*"))
+                        });
+                        if painted && (p1.1 - p0.1).abs() <= 1.3 && right - left >= 2.0 {
+                            if let Some(hit) = rules.iter().find(|r| {
+                                left >= r.0 - 0.5 && right <= r.2 + 0.5
+                                    && mid >= r.1 && mid <= r.3
+                            }) {
+                                // TeX writes each rule as q 1 0 0 1 x y cm
+                                // 0 0 w h re f Q. Move the isolated cm because
+                                // the zero-valued rectangle coordinate cannot
+                                // hold a longer fixed-width number.
+                                let isolated = index >= 12
+                                    && matches!(&tokens[index - 12].kind, ContentTokKind::Operator("q"))
+                                    && matches!(&tokens[index - 5].kind, ContentTokKind::Operator("cm"))
+                                    && tokens.get(index + 2).is_some_and(|t| {
+                                        matches!(&t.kind, ContentTokKind::Operator("Q"))
+                                    });
+                                for k in 0..2 {
+                                    let delta = if k == 0 { hit.4 } else { hit.5 };
+                                    if delta.abs() <= 0.001 {
+                                        continue;
+                                    }
+                                    let span = (n[k].0, n[k].1);
+                                    let value = n[k].2 + delta / if k == 0 { ctm.a } else { ctm.d };
+                                    if pdf_num_fitted(value, span.1 - span.0).is_some() {
+                                        edits.push((span, value));
+                                    } else if isolated {
+                                        let xy = &tokens[index - 7 + k];
+                                        if let ContentTokKind::Number(v) = xy.kind {
+                                            let parent = stack.last().copied().unwrap_or(init);
+                                            if form_upright(parent) {
+                                                let scale = if k == 0 { parent.a } else { parent.d };
+                                                edits.push(((xy.start, xy.end), v + delta / scale));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                nums.clear();
+            }
+            ContentTokKind::Break => nums.clear(),
+        }
+    }
+    if bytes.len() != before.len() {
+        return false;
+    }
+    let mut changed = false;
+    for (span, value) in edits {
+        if bytes[span.0..span.1] == before[span.0..span.1] {
+            changed |= splice_fitted_number(bytes, span, value);
+        }
     }
     changed
 }
@@ -34997,6 +35399,206 @@ fn formula_lead_mates(leads: &HashSet<u32>, extraction: &Extraction) -> HashMap<
         }
     }
     mates
+}
+
+/// A display line can start with a superscript, leaving operators and scripts
+/// of the same equation behind. Carry only those stranded source glyphs with
+/// the existing shift; do not change how the page was laid out.
+fn carry_display_formula_fragments(
+    drawn: &[Drawn],
+    extraction: &Extraction,
+    listing: &mut [ListingShift],
+    stack: &mut [ListingShift],
+    succeeded: &HashSet<u32>,
+) {
+    let by_id = glyph_index(&extraction.glyphs);
+    let mut taken: HashSet<u32> = drawn
+        .iter()
+        .flat_map(|line| line.glyph_ids.iter().copied())
+        .chain(succeeded.iter().copied())
+        .collect();
+    // Listing shifts take precedence over stack shifts during deduplication.
+    let listed: HashSet<u32> = listing.iter().flat_map(|s| s.ids.iter().copied()).collect();
+    for shift in listing.iter().chain(stack.iter()) {
+        taken.extend(shift.ids.iter().copied());
+    }
+    let mut pages: HashMap<u32, Vec<&Glyph>> = HashMap::default();
+    for g in &extraction.glyphs {
+        if !g.invisible && !g.sideways() && !g.vertical
+            && (!g.unicode.trim().is_empty() || g.unmapped)
+        {
+            pages.entry(g.page_index).or_default().push(g);
+        }
+    }
+    let braces = underbraces(extraction);
+    let relation = |g: &Glyph| matches!(g.unicode.trim(), "=" | "≤" | "≥" | "≈" | "≡");
+
+    for (is_listing, shifts) in [(true, listing), (false, stack)] {
+        for shift in shifts.iter_mut() {
+            if shift.dx.abs() > 0.3 || shift.dy.abs() <= 0.4 {
+                continue;
+            }
+            let mut moved: Vec<&Glyph> = shift.ids.iter()
+                .filter(|id| is_listing || !listed.contains(id))
+                .filter_map(|id| by_id.get(id).map(|&i| &extraction.glyphs[i]))
+                .filter(|g| g.page_index == shift.page)
+                .collect();
+            if moved.iter().filter(|g| is_math_font(&g.font_name)).count() < 3 {
+                continue;
+            }
+            let Some(page) = pages.get(&shift.page) else { continue; };
+
+            for b in braces.iter().filter(|b| b.page == shift.page) {
+                let carried = b.ids.iter().filter(|id| moved.iter().any(|m| m.id == **id)).count();
+                if carried * 2 < b.ids.len() {
+                    continue;
+                }
+                // Never pull a caption away from a brace whose pieces disagree,
+                // or duplicate a caption that has already been translated.
+                let whole: Vec<&Glyph> = page.iter().copied()
+                    .filter(|g| b.ids.contains(&g.id) || b.contains_caption(*g))
+                    .collect();
+                if !whole.iter().all(|g| {
+                    moved.iter().any(|m| m.id == g.id) || !taken.contains(&g.id)
+                }) {
+                    continue;
+                }
+                for g in whole {
+                    if taken.insert(g.id) {
+                        shift.ids.push(g.id);
+                        moved.push(g);
+                    }
+                }
+            }
+
+            // Only listing-type shifts represent complete display blocks.
+            if !is_listing || cluster_is_prose_sentence(&moved) {
+                continue;
+            }
+            // A stranded relation immediately before a moved math glyph marks
+            // a continuation row whose baseline was split by a superscript.
+            let anchors: Vec<&Glyph> = page
+                .iter()
+                .copied()
+                .filter(|r| {
+                    !taken.contains(&r.id)
+                        && relation(r)
+                        && !crate::segment::mono_face(&r.font_name)
+                        && moved.iter().any(|m| {
+                            let (r0, r1) = formula_glyph_span(r);
+                            let (m0, m1) = formula_glyph_span(m);
+                            is_math_font(&m.font_name)
+                                && m.matrix[4] > r.matrix[4]
+                                && (m.matrix[5] - r.matrix[5]).abs() <= 0.15
+                                && (m.font_size - r.font_size).abs() <= 0.15
+                                && formula_horiz_gap(r0, r1, m0, m1) <= r.font_size
+                                && moved.iter().any(|s| {
+                                    s.font_size <= m.font_size * 0.85
+                                        && s.matrix[5] > m.matrix[5] + m.font_size * 0.2
+                                        && s.matrix[5] <= m.matrix[5] + m.font_size * 0.65
+                                        && s.matrix[4] > m.matrix[4]
+                                        && s.unicode.chars().any(char::is_alphanumeric)
+                                })
+                        })
+                })
+                .collect();
+            for anchor in anchors {
+                if taken.contains(&anchor.id) {
+                    continue;
+                }
+                let y = anchor.matrix[5];
+                let size = anchor.font_size;
+                let row: Vec<&Glyph> = moved
+                    .iter()
+                    .copied()
+                    .filter(|m| {
+                        (m.matrix[5] - y).abs() <= 0.15
+                            && (m.font_size - size).abs() <= 0.15
+                            && m.matrix[4] >= anchor.matrix[4]
+                    })
+                    .collect();
+                let eligible = |g: &Glyph, taken: &HashSet<u32>| {
+                    !taken.contains(&g.id)
+                        && !crate::segment::mono_face(&g.font_name)
+                        && g.font_size <= size * 0.85
+                        && (g.matrix[5] - y).abs() > 0.15
+                        && g.matrix[5] - y >= -size * 0.4
+                        && g.matrix[5] - y <= size * 0.65
+                        && g.matrix[4] >= anchor.matrix[4]
+                };
+                let attached = |g: &Glyph| {
+                    row.iter().any(|m| {
+                        let (m0, m1) = formula_glyph_span(m);
+                        (is_math_font(&m.font_name) || matches!(m.unicode.trim(), ")" | "]" | "}"))
+                            && g.matrix[4] >= m0 + (m1 - m0) * 0.5
+                            && g.matrix[4]
+                                <= m1.max(m.matrix[4] + m.advance[0].max(0.0)) + size * 0.35
+                    })
+                };
+                let mut scripts: Vec<&Glyph> = moved
+                    .iter()
+                    .copied()
+                    .filter(|g| {
+                        g.font_size <= size * 0.85
+                            && (g.matrix[5] - y).abs() > 0.15
+                            && g.matrix[5] - y >= -size * 0.4
+                            && g.matrix[5] - y <= size * 0.65
+                            && attached(*g)
+                    })
+                    .collect();
+                let mut additions = vec![anchor];
+                for g in page.iter().copied() {
+                    if eligible(g, &taken) && attached(g) {
+                        additions.push(g);
+                        scripts.push(g);
+                    }
+                }
+                let mut index = 0;
+                while index < scripts.len() {
+                    let prev = scripts[index];
+                    index += 1;
+                    for g in page.iter().copied() {
+                        if eligible(g, &taken)
+                            && !additions.iter().any(|a| a.id == g.id)
+                            && !scripts.iter().any(|a| a.id == g.id)
+                            && (g.font_size - prev.font_size).abs() < 0.1
+                            && (g.matrix[5] - prev.matrix[5]).abs() <= 0.15
+                            && g.matrix[4] > prev.matrix[4]
+                            && formula_horiz_gap(
+                                formula_glyph_span(g).0,
+                                formula_glyph_span(g).1,
+                                formula_glyph_span(prev).0,
+                                formula_glyph_span(prev).1,
+                            ) <= 0.6
+                        {
+                            additions.push(g);
+                            scripts.push(g);
+                        }
+                    }
+                }
+                // Repair the row as a whole, or leave it unchanged.
+                let collides = additions.iter().any(|g| {
+                    let (x0, x1) = formula_glyph_span(g);
+                    let gy = g.matrix[5] + shift.dy;
+                    drawn.iter().any(|d| {
+                        d.page == shift.page
+                            && !d.text.trim().is_empty()
+                            && (d.y - gy).abs() < d.size.min(g.font_size) * 0.65
+                            && x0 < d.x + d.widths.iter().sum::<f32>()
+                            && x1 > d.x
+                    })
+                });
+                if !collides {
+                    for g in additions {
+                        if taken.insert(g.id) {
+                            shift.ids.push(g.id);
+                            moved.push(g);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// `p_ij =` rode a paragraph pull while its fraction did not, and the
@@ -55633,6 +56235,219 @@ q\n1 0 0 1 108 94.002 cm\n[]0 d 0 J 0.398 w 0 0 m 143.462 0 l S\nQ\n"
             &[],
         ));
         assert!(!String::from_utf8(pieces).unwrap().contains("26.108"));
+    }
+
+
+    #[test]
+    fn p2_math_stranded_scripts_follow_their_display_equation() {
+        let mut glyphs = vec![
+            // Row 1: U_k(x) = E[Y]
+            { let mut g = ink_glyph(1, 218.5, 115.1, 10.9, "U"); g.font_name = "CMMI10".into(); g },
+            { let mut g = ink_glyph(2, 231.1, 115.1, 10.9, "("); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(3, 235.3, 115.1, 10.9, "x"); g.font_name = "CMMI10".into(); g },
+            { let mut g = ink_glyph(4, 245.1, 115.1, 10.9, ")"); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(5, 252.4, 115.1, 10.9, "="); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(6, 263.9, 115.1, 10.9, "E"); g.font_name = "MSBM10".into(); g },
+            // Row 2 superscripts (8pt, y=101.5)
+            { let mut g = ink_glyph(10, 272.4, 101.5, 8.0, "r"); g.font_name = "CMR8".into(); g },
+            { let mut g = ink_glyph(11, 276.4, 101.5, 8.0, "e"); g.font_name = "CMR8".into(); g },
+            { let mut g = ink_glyph(12, 280.4, 101.5, 8.0, "s"); g.font_name = "CMR8".into(); g },
+            { let mut g = ink_glyph(13, 335.7, 101.5, 8.0, "h"); g.font_name = "CMR8".into(); g },
+            { let mut g = ink_glyph(14, 339.7, 101.5, 8.0, "a"); g.font_name = "CMR8".into(); g },
+            // Row 2 baseline (10.9pt, y=97.0)
+            { let mut g = ink_glyph(20, 252.4, 97.0, 10.9, "="); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(21, 263.9, 97.0, 10.9, "P"); g.font_name = "CMMI10".into(); g },
+            { let mut g = ink_glyph(22, 295.5, 97.0, 10.9, "("); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(23, 299.8, 97.0, 10.9, "x"); g.font_name = "CMMI10".into(); g },
+            { let mut g = ink_glyph(24, 309.6, 97.0, 10.9, ")"); g.font_name = "CMR10".into(); g },
+            { let mut g = ink_glyph(25, 316.2, 97.0, 10.9, "−"); g.font_name = "CMSY10".into(); g },
+            { let mut g = ink_glyph(26, 327.1, 97.0, 10.9, "P"); g.font_name = "CMMI10".into(); g },
+            // Row 2 subscripts (8pt, y=94.2..95.3)
+            { let mut g = ink_glyph(30, 270.9, 94.2, 8.0, "k"); g.font_name = "CMMI8".into(); g },
+            { let mut g = ink_glyph(31, 306.0, 95.3, 8.0, "t"); g.font_name = "CMMI8".into(); g },
+            { let mut g = ink_glyph(32, 334.2, 94.2, 8.0, "k"); g.font_name = "CMMI8".into(); g },
+        ];
+        let mut separate = ink_glyph(40, 270.9, 70.0, 8.0, "z");
+        separate.font_name = "CMMI8".into();
+        glyphs.push(separate);
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: vec![],
+            glyphs,
+            regions: vec![],
+            diagnostics: vec![],
+        };
+        let original = vec![1, 2, 3, 4, 5, 6, 10, 11, 12, 21, 22, 23, 24, 25, 26];
+        let mut listing = vec![ListingShift {
+            page: 0,
+            ids: original.clone(),
+            dx: 0.0,
+            dy: 30.0,
+            host_y: f32::NAN,
+        }];
+        let translated = HashSet::from_iter([32]);
+        carry_display_formula_fragments(
+            &[],
+            &extraction,
+            &mut listing,
+            &mut [],
+            &translated,
+        );
+        for id in original.iter().copied().chain([13, 14, 20, 30, 31]) {
+            assert!(listing[0].ids.contains(&id), "missing {id}: {:?}", listing[0].ids);
+        }
+        assert!(!listing[0].ids.contains(&40), "a separate row must stay");
+        assert!(!listing[0].ids.contains(&32), "translated glyphs must not be duplicated");
+        assert_eq!(listing[0].dy, 30.0);
+    }
+
+    #[test]
+    fn p2_math_underbrace_caption_follows_its_equation() {
+        let mut left = ink_glyph(1, 210.0, 215.2, 9.7, "");
+        left.font_name = "CMEX10".into();
+        left.char_code = vec![124];
+        let mut right = ink_glyph(2, 260.0, 215.2, 9.7, "");
+        right.font_name = "CMEX10".into();
+        right.char_code = vec![125];
+        let mut glyphs = vec![left, right];
+        for (i, text) in ["x", "y", "z"].iter().enumerate() {
+            let mut g = ink_glyph(3 + i as u32, 215.0 + i as f32 * 15.0, 228.4, 9.7, text);
+            g.font_name = "CMMI10".into();
+            glyphs.push(g);
+        }
+        glyphs.push(ink_glyph(10, 220.0, 206.8, 6.8, "L"));
+        glyphs.push(ink_glyph(11, 220.0, 185.0, 9.7, "P"));
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: vec![],
+            glyphs,
+            regions: vec![],
+            diagnostics: vec![],
+        };
+        let mut listing = vec![ListingShift {
+            page: 0,
+            ids: vec![1, 2, 3, 4, 5],
+            dx: 0.0,
+            dy: 40.0,
+            host_y: f32::NAN,
+        }];
+        carry_display_formula_fragments(
+            &[],
+            &extraction,
+            &mut listing,
+            &mut [],
+            &HashSet::default(),
+        );
+        assert_eq!(listing[0].ids, vec![1, 2, 3, 4, 5, 10]);
+    }
+
+    #[test]
+    fn p2_math_shift_hairlines_moves_wide_underbrace_re_inside_form_xobject() {
+        // Form XObject scaled by 0.973 with ty=35.6 (like pdflatex-included PDF).
+        // Local cm (197.688, 184.522) maps to page user space (192.35, 215.14).
+        // A 46.878pt-wide underbrace rule must shift by dy / 0.973.
+        let mut bytes = b"q 1 0 0 1 197.688 184.522 cm 0 0 46.878 1.195 re f Q".to_vec();
+        let init_ctm = FormMtx {
+            a: 0.973,
+            b: 0.0,
+            c: 0.0,
+            d: 0.973,
+            e: 0.0,
+            f: 35.6,
+        };
+        let boxes = vec![(163.8, 212.0, 491.0, 240.0, 0.0, 41.8)];
+        let before = bytes.clone();
+        let changed = shift_underbrace_rules(&mut bytes, &before, &boxes, init_ctm);
+        assert!(changed, "wide underbrace re inside Form XObject should shift");
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("197.688 227.4"), "{text}");
+        assert!(text.contains("0 0 46.878 1.195 re f"), "{text}");
+        assert_eq!(bytes.len(), before.len());
+
+        // A rectangle outside the detected underbrace is not touched.
+        let mut unrelated = b"0 300 46.878 1.195 re f".to_vec();
+        let original = unrelated.clone();
+        assert!(!shift_underbrace_rules(&mut unrelated, &original, &boxes, init_ctm));
+        assert_eq!(unrelated, original);
+    }
+
+    #[test]
+    fn p2_math_underbrace_caption_is_detected_below_cmex_glyphs() {
+        let mut cmex1 = ink_glyph(1, 210.0, 215.2, 9.7, "");
+        cmex1.char_code = vec![124];
+        cmex1.font_name = "CMEX10".into();
+        cmex1.unmapped = true;
+        let mut cmex2 = ink_glyph(2, 242.0, 215.2, 9.7, "");
+        cmex2.char_code = vec![125];
+        cmex2.font_name = "CMEX10".into();
+        cmex2.unmapped = true;
+        let cap1 = ink_glyph(10, 217.0, 206.8, 6.8, "O");
+        let cap2 = ink_glyph(11, 224.0, 206.8, 6.8, "r");
+        let cap3 = ink_glyph(12, 230.0, 206.8, 6.8, "i");
+        let body = ink_glyph(20, 105.0, 185.0, 9.7, "S");
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: vec![],
+            glyphs: vec![cmex1, cmex2, cap1, cap2, cap3, body],
+            regions: vec![],
+            diagnostics: vec![],
+        };
+        let cap_refs: Vec<&Glyph> = extraction.glyphs[2..5].iter().collect();
+        let body_refs: Vec<&Glyph> = extraction.glyphs[5..6].iter().collect();
+        assert!(is_underbrace_caption(&cap_refs, &extraction));
+        assert!(!is_underbrace_caption(&body_refs, &extraction));
+    }
+
+    #[test]
+    fn p2_math_pack_connective_stamps_includes_high_math_superscripts() {
+        // Reproduces "where head_i = Attention(Q W_i^Q, ...)" where superscript Q
+        // sits at y + 0.48 * size (4.8pt above 9.96pt baseline).
+        let mut w_base = ink_glyph(1, 224.5, 619.8, 9.96, "w");
+        w_base.source.object_id = Some("1 0".into());
+        w_base.source.byte_start = 10;
+        w_base.source.byte_end = 15;
+        let mut h_base = ink_glyph(2, 260.0, 619.8, 9.96, "W");
+        h_base.font_name = "CMMI10".into();
+        h_base.source.object_id = Some("1 0".into());
+        h_base.source.byte_start = 20;
+        h_base.source.byte_end = 25;
+        let mut q_sup = ink_glyph(3, 270.0, 624.6, 6.97, "Q");
+        q_sup.font_name = "CMMI7".into();
+        q_sup.source.object_id = Some("1 0".into());
+        q_sup.source.byte_start = 30;
+        q_sup.source.byte_end = 35;
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: vec![],
+            glyphs: vec![w_base, h_base, q_sup],
+            regions: vec![],
+            diagnostics: vec![],
+        };
+        let mut stamps = vec![ConnectiveStamp {
+            page: 0,
+            x: 224.5,
+            y: 619.8,
+            size: 9.96,
+            text: "其中".into(),
+            color: Color::gray(0.0),
+            glyph_ids: vec![1],
+            bold: false,
+            source_right: 252.0,
+        }];
+        let mut shifts = Vec::new();
+        pack_connective_stamps(
+            &mut stamps,
+            &extraction,
+            &[],
+            &HashMap::default(),
+            &mut shifts,
+        );
+        let shifted_ids: Vec<u32> = shifts.iter().flat_map(|s| s.ids.iter().copied()).collect();
+        assert!(
+            shifted_ids.contains(&2) && shifted_ids.contains(&3),
+            "both baseline W and high superscript Q (+0.48em) must shift left: {:?}",
+            shifted_ids
+        );
     }
 
     #[test]
