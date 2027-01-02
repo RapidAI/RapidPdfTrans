@@ -11951,6 +11951,12 @@ fn pull_midword_wrap(lines: &mut [Drawn], extraction: &Extraction, shifts: &[Lis
         if beside_left {
             continue;
         }
+        // Every line of a centered first-page title has its own center.
+        // Pulling a short wrapped line to the left edge of the line above
+        // breaks that axis.
+        if page == 0 && size >= 12.0 && source_ids_form_display_title(&ids, extraction) {
+            continue;
+        }
         let column = lines
             .iter()
             .filter(|line| {
@@ -18533,6 +18539,104 @@ fn centered_body_block(
         )
 }
 
+
+/// The block is a hanging-indent item opened by a label (`RQ1.`, `(a)`):
+/// a later line starts right of the label margin.
+fn hanging_labeled_item_ink(ink: &[InkLine<'_>]) -> bool {
+    if ink.len() < 2 {
+        return false;
+    }
+    let first = &ink[0];
+    if crate::segment::labeled_item_text_start(&ink_line_text(first)).is_none() {
+        return false;
+    }
+    let size = first
+        .glyphs
+        .iter()
+        .map(|glyph| glyph.font_size)
+        .fold(1.0f32, f32::max);
+    ink[1..]
+        .iter()
+        .any(|line| line.left > first.left + size * 0.8)
+}
+
+/// Two or more lines of one centered display title on the first page.
+fn centered_display_title_axis(ink: &[InkLine<'_>], media: [f32; 4]) -> Option<f32> {
+    if ink.len() < 2 || ink.len() > 4 {
+        return None;
+    }
+    let page = ink[0].glyphs.first()?.page_index;
+    if page != 0 || ink.iter().any(|line| line.glyphs.iter().any(|g| g.page_index != page)) {
+        return None;
+    }
+    let size_of = |line: &InkLine<'_>| {
+        line.glyphs
+            .iter()
+            .map(|glyph| glyph.font_size)
+            .fold(0.0f32, f32::max)
+    };
+    let size = ink.iter().map(size_of).fold(0.0f32, f32::max);
+    if size < 13.0 {
+        return None;
+    }
+    if ink.iter().any(|line| (size_of(line) - size).abs() > size * 0.08) {
+        return None;
+    }
+    let mid = |line: &InkLine<'_>| (line.left + line.right) * 0.5;
+    let mids: Vec<f32> = ink.iter().map(mid).collect();
+    let axis = mids.iter().sum::<f32>() / mids.len() as f32;
+    if mids.iter().any(|m| (m - axis).abs() > size * 0.6) {
+        return None;
+    }
+    let page_mid = (media[0] + media[2]) * 0.5;
+    if (axis - page_mid).abs() > size * 1.5 {
+        return None;
+    }
+    let left_min = ink.iter().map(|line| line.left).fold(f32::MAX, f32::min);
+    let left_max = ink.iter().map(|line| line.left).fold(f32::MIN, f32::max);
+    if left_max - left_min <= size * 0.8 {
+        return None;
+    }
+    let widest = ink
+        .iter()
+        .map(|line| line.right - line.left)
+        .fold(0.0f32, f32::max);
+    if widest < size * 14.0 {
+        return None;
+    }
+    for line in ink {
+        let text = ink_line_text(line);
+        if text.contains('@') || text.contains(',') || text.chars().any(|ch| ch.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(axis)
+}
+
+fn source_ids_form_display_title(ids: &[u32], extraction: &Extraction) -> bool {
+    if ids.len() < 2 {
+        return false;
+    }
+    let wanted: HashSet<u32> = ids.iter().copied().collect();
+    let source: Vec<&Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|glyph| wanted.contains(&glyph.id))
+        .collect();
+    if !source.iter().any(|glyph| glyph.font_size >= 13.0)
+        || source.iter().any(|glyph| glyph.page_index != 0)
+    {
+        return false;
+    }
+    let media = extraction
+        .pages
+        .iter()
+        .find(|info| info.index == 0)
+        .map(|info| info.media_box)
+        .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    centered_display_title_axis(&ink_lines(&source), media).is_some()
+}
+
 fn source_block_align(
     ink: &[InkLine<'_>],
     media: [f32; 4],
@@ -20599,7 +20703,23 @@ fn layout_segment(
         && callout.is_none()
         && quotes.is_empty()
         && centered_body_block(&ink, level, media, extraction);
+    let display_title = !bilingual
+        && numbered.is_none()
+        && bullet.is_none()
+        && hanging.is_none()
+        && run_in.is_none()
+        && callout.is_none()
+        && quotes.is_empty()
+        && holes.is_empty()
+        && centered_display_title_axis(&ink, media).is_some();
+    let centered_prose = centered_prose || display_title;
     if centered_prose {
+        indent_ems = 0.0;
+    }
+    // The label of a hanging-indent item starts on the list margin; a
+    // paragraph indent would push it onto the hanging edge of its wrap.
+    let hanging_labeled = !bilingual && hanging_labeled_item_ink(&ink);
+    if hanging_labeled {
         indent_ems = 0.0;
     }
     let callout_indent = callout
@@ -20978,11 +21098,29 @@ fn layout_segment(
     // closer cannot cross, because the line no longer shares a left edge.
     // A numbered item hangs its words on one left edge. `3. The mural … and`
     // over `north = … northwest.` can look centered by coincidence.
-    let align = if bilingual || numbered.is_some() {
+    let mut align = if bilingual || numbered.is_some() {
         crate::overlap::BlockAlign::Start
     } else {
         source_block_align(&ink, media, extraction)
     };
+    // A hanging-indent labeled item (`RQ1. …` / `Sinhala prompts …`) has a
+    // full first line and a shorter indented wrap. Both lines can share the
+    // page midpoint, which reads as a centered block and pushed the item
+    // into the middle of the column. The label sits on the list margin.
+    if !bilingual && hanging_labeled_item_ink(&ink) {
+        align = crate::overlap::BlockAlign::Start;
+    }
+    // A centered display title whose first line nearly fills the measure
+    // starts close to the body margin, so the margin test called it flush
+    // left and the merged title stayed at the left edge.
+    if !bilingual
+        && numbered.is_none()
+        && !matches!(align, crate::overlap::BlockAlign::Center { .. })
+    {
+        if let Some(axis) = centered_display_title_axis(&ink, media) {
+            align = crate::overlap::BlockAlign::Center { axis };
+        }
+    }
     // A centered title shares its right edge with whatever else happens to
     // end there (a figure's tick labels). That is not a right-aligned block.
     if !matches!(align, crate::overlap::BlockAlign::Center { .. })
@@ -28899,6 +29037,21 @@ fn close_column_holes_with(
                     extra = 0.0;
                 }
                 hold_scripts = false;
+            }
+            // The author block under a document title is a separate,
+            // stationary part of the first page. A shorter translated title
+            // must not pull only part of that block upward.
+            if page == 0 && extra > 0.0 {
+                if let Some(above) = prev.as_ref() {
+                    if above.size >= 13.0 && above.bottom > above.source_bottom + 1.0 {
+                        if let Some(&first) = above.indices.first() {
+                            if source_ids_form_display_title(&drawn[first].glyph_ids, extraction) {
+                                shift = 0.0;
+                                extra = 0.0;
+                            }
+                        }
+                    }
+                }
             }
             shift += extra;
             // `，否则为 0。` is the roman tail of `ϕ(a)=ϕ(a)`. Pulling that
@@ -46893,6 +47046,87 @@ q\n1 0 0 1 501.7 120.182 cm\n[]0 d 0 J 0.398 w 0 0 m 0 6.725 l S\nQ\n";
             "a different segment moved to {:.1}",
             lines[2].x
         );
+    }
+
+    #[test]
+    fn wrapped_centered_display_titles_keep_every_line_centered() {
+        let mut glyphs = Vec::new();
+        for (text, y) in [
+            ("Learning Robust Representations for Autonomous", 700.0),
+            ("Robots", 680.0),
+        ] {
+            let width = text.chars().count() as f32 * 7.0;
+            for (i, ch) in text.chars().enumerate() {
+                glyphs.push(ink_glyph(
+                    glyphs.len() as u32,
+                    306.0 - width / 2.0 + i as f32 * 7.0,
+                    y,
+                    14.0,
+                    &ch.to_string(),
+                ));
+            }
+        }
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let ink = ink_lines(&refs);
+        let axis = centered_display_title_axis(&ink, [0.0, 0.0, 612.0, 792.0])
+            .expect("centered title");
+        assert!((axis - 306.0).abs() < 1.0, "{axis}");
+        let mut head = han_line(200.0, 700.0, "面向知识密集型任务的检索增");
+        head.size = 14.0;
+        let mut tail = han_line(292.0, 680.0, "强生成");
+        tail.size = 14.0;
+        head.glyph_ids = (0..glyphs.len() as u32).collect();
+        tail.glyph_ids = head.glyph_ids.clone();
+        let before = tail.x;
+        let mut lines = vec![head, tail];
+        let extraction = Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs,
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        pull_midword_wrap(&mut lines, &extraction, &[]);
+        assert!((lines[1].x - before).abs() < 0.5, "title moved to {}", lines[1].x);
+
+        let mut extraction = extraction;
+        for glyph in &mut extraction.glyphs {
+            glyph.page_index = 1;
+        }
+        let refs: Vec<&Glyph> = extraction.glyphs.iter().collect();
+        assert!(centered_display_title_axis(&ink_lines(&refs), [0.0, 0.0, 612.0, 792.0]).is_none());
+    }
+
+    #[test]
+    fn hanging_labeled_items_are_recognized_for_left_alignment() {
+        let build = |first: &str, continuation_x: f32| {
+            let mut glyphs = Vec::new();
+            for (text, x, y) in [
+                (first, 124.0, 400.0),
+                ("the continuation of this item?", continuation_x, 388.0),
+            ] {
+                for (i, ch) in text.chars().enumerate() {
+                    glyphs.push(ink_glyph(
+                        glyphs.len() as u32,
+                        x + i as f32 * 5.0,
+                        y,
+                        10.0,
+                        &ch.to_string(),
+                    ));
+                }
+            }
+            glyphs
+        };
+        for (first, x, expected) in [
+            ("RQ1. How does the model compare with", 154.0, true),
+            ("RO2. To estimate harmful reply rates", 154.0, true),
+            ("The model replies to the same questions", 154.0, false),
+            ("RQ1. How does the model compare with", 124.0, false),
+        ] {
+            let glyphs = build(first, x);
+            let refs: Vec<&Glyph> = glyphs.iter().collect();
+            assert_eq!(hanging_labeled_item_ink(&ink_lines(&refs)), expected, "{first} {x}");
+        }
     }
 
     #[test]

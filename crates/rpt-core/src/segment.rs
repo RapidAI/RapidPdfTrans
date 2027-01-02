@@ -2526,7 +2526,10 @@ fn assemble(
         }
         lines.retain(|line| !line.glyphs.is_empty());
     }
-    let mut paragraphs = stitch_page_continuations(join_paragraphs(lines));
+    let mut paragraphs = join_paragraphs(lines);
+    merge_centered_display_titles(&mut paragraphs);
+    merge_hanging_labeled_items(&mut paragraphs);
+    let mut paragraphs = stitch_page_continuations(paragraphs);
     if !ruled_algorithm.is_empty() {
         for para in &mut paragraphs {
             for line in para.iter_mut() {
@@ -6512,6 +6515,262 @@ fn join_paragraphs(lines: Vec<VisualLine<'_>>) -> Vec<Vec<VisualLine<'_>>> {
     paragraphs
 }
 
+
+/// Two or more lines of one centered display title (`Safety Doesn't
+/// Translate: … VLM-Controlled` / `Robots`). The short second line is
+/// centered under the first, so its left edge is far from the first line's
+/// and the margin join leaves it alone. Each line was then translated and
+/// aligned on its own: the full first line stayed at the left, the short
+/// second line was centered, and the model could drop half the title.
+fn centered_title_wrap(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
+    if upper.page != lower.page || upper.page != 0 {
+        return false;
+    }
+    if upper.toc || lower.toc || !upper.sole_on_baseline || !lower.sole_on_baseline {
+        return false;
+    }
+    let size = upper.size.max(lower.size).max(1.0);
+    // Display type only: body-size centered lines (author lists, notices)
+    // keep their own segmentation.
+    if size < 13.0 || (upper.size - lower.size).abs() > size * 0.08 {
+        return false;
+    }
+    if upper.font != lower.font {
+        return false;
+    }
+    let dy = upper.y - lower.y;
+    if dy < size * 0.7 || dy > size * 1.6 {
+        return false;
+    }
+    let upper_mid = (upper.left + upper.right) * 0.5;
+    let lower_mid = (lower.left + lower.right) * 0.5;
+    if (upper_mid - lower_mid).abs() > size * 0.6 {
+        return false;
+    }
+    // Centered lines of different widths do not share a left edge.
+    if (upper.left - lower.left).abs() <= size * 0.8 {
+        return false;
+    }
+    let upper_text = upper.text.trim();
+    let lower_text = lower.text.trim();
+    if upper_text.is_empty() || lower_text.is_empty() {
+        return false;
+    }
+    // A finished sentence is not the opening line of a title.
+    if upper_text.ends_with(['.', '!', '?', '。', '！', '？']) {
+        return false;
+    }
+    // Author and affiliation rows carry commas, emails, or digits.
+    for text in [upper_text, lower_text] {
+        if text.contains('@') || text.contains(',') || text.chars().any(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+        if text.chars().filter(|ch| ch.is_alphabetic()).count() < 3 {
+            return false;
+        }
+    }
+    // The first line of a title runs most of the measure.
+    upper.right - upper.left >= size * 14.0
+}
+
+fn merge_centered_display_titles(paragraphs: &mut Vec<Vec<VisualLine<'_>>>) {
+    loop {
+        let mut found = None;
+        'outer: for (i, upper) in paragraphs.iter().enumerate() {
+            let (Some(first), Some(last)) = (upper.first(), upper.last()) else {
+                continue;
+            };
+            if upper.len() > 3 || first.page != 0 {
+                continue;
+            }
+            for (j, lower) in paragraphs.iter().enumerate() {
+                if i == j || lower.is_empty() {
+                    continue;
+                }
+                if centered_title_wrap(last, &lower[0]) {
+                    found = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j)) = found else {
+            break;
+        };
+        let tail = std::mem::take(&mut paragraphs[j]);
+        paragraphs[i].extend(tail);
+        paragraphs.retain(|para| !para.is_empty());
+    }
+}
+
+/// `RQ1.`, `RO2.`, `(a)`, `(iii)`, `A.` at the start of a list item, with
+/// the byte offset where the item text begins. Numbered `1.` items are
+/// already joined by `hanging_numbered_continuation`.
+pub(crate) fn labeled_item_text_start(text: &str) -> Option<usize> {
+    // Parenthesized labels also open algorithm steps, theorem statements,
+    // figure panels and table captions. Keep their existing segmentation.
+    if text.trim_start().starts_with('(') {
+        return None;
+    }
+    enumerated_label_text_start(text)
+}
+
+fn enumerated_label_text_start(text: &str) -> Option<usize> {
+    let trimmed = text.trim_start();
+    let lead = text.len() - trimmed.len();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() == Some(&b'(') {
+        let close = trimmed.find(')')?;
+        let inner = &trimmed[1..close];
+        let alpha = !inner.is_empty()
+            && inner.len() <= 2
+            && inner.chars().all(|ch| ch.is_ascii_alphabetic());
+        let roman = !inner.is_empty()
+            && inner.len() <= 4
+            && inner.chars().all(|ch| matches!(ch, 'i' | 'v' | 'x'));
+        let digit = !inner.is_empty() && inner.len() <= 2 && inner.bytes().all(|b| b.is_ascii_digit());
+        if !(alpha || roman || digit) {
+            return None;
+        }
+        let rest = &trimmed[close + 1..];
+        let rest_trim = rest.trim_start();
+        if rest_trim.len() == rest.len() || !rest_trim.starts_with(char::is_alphabetic) {
+            return None;
+        }
+        return Some(lead + close + 1 + (rest.len() - rest_trim.len()));
+    }
+    let letters = trimmed.chars().take_while(|ch| ch.is_ascii_uppercase()).count();
+    // A lone capital (`J. Futoma, …`) opens a reference or an initial, not
+    // a list label.
+    if letters < 2 || letters > 4 {
+        return None;
+    }
+    let digits = trimmed[letters..].bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 2 {
+        return None;
+    }
+    // A single capital is a label only as `A.` / `B)`.
+    let mut end = letters + digits;
+    if end >= bytes.len() || !(bytes[end] == b'.' || bytes[end] == b')') {
+        return None;
+    }
+    end += 1;
+    if end >= bytes.len() || bytes[end] != b' ' {
+        return None;
+    }
+    let rest = &trimmed[end..];
+    let rest_trim = rest.trim_start();
+    if !rest_trim.starts_with(char::is_alphabetic) {
+        return None;
+    }
+    Some(lead + end + (rest.len() - rest_trim.len()))
+}
+
+/// Left edge of the item text after a label such as `RQ1.`.
+fn text_after_label_x(line: &VisualLine<'_>) -> Option<f32> {
+    let start = labeled_item_text_start(&line.text)?;
+    let mut glyphs = line.glyphs.clone();
+    glyphs.sort_by(|left, right| left.matrix[4].total_cmp(&right.matrix[4]));
+    // Walk the label glyphs by character count of the prefix.
+    let prefix_chars = line.text[..start].chars().filter(|ch| !ch.is_whitespace()).count();
+    let mut seen = 0;
+    for glyph in &glyphs {
+        let token = glyph.unicode.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if seen >= prefix_chars {
+            return Some(glyph.matrix[4]);
+        }
+        seen += token.chars().count();
+    }
+    None
+}
+
+/// A hanging-indent labeled item (`RQ1. …` / `Sinhala prompts …`) whose
+/// wrap starts at the text edge after the label, not at the label margin.
+fn hanging_labeled_continuation(item: &[VisualLine<'_>], lower: &VisualLine<'_>) -> bool {
+    let Some(first) = item.first() else {
+        return false;
+    };
+    let Some(last) = item.last() else {
+        return false;
+    };
+    if last.page != lower.page {
+        return false;
+    }
+    if labeled_item_text_start(&first.text).is_none() {
+        return false;
+    }
+    if labeled_item_text_start(&lower.text).is_some()
+        || numbered_item_body(&lower.text).is_some()
+        || starts_with_list_marker(&lower.text)
+    {
+        return false;
+    }
+    let Some(text_x) = text_after_label_x(first) else {
+        return false;
+    };
+    let size = last.size.max(lower.size).max(1.0);
+    let dy = last.y - lower.y;
+    if dy < size * 0.7 || dy > size * 1.8 {
+        return false;
+    }
+    if (last.size - lower.size).abs() > size * 0.2 {
+        return false;
+    }
+    if !fonts_can_join(last, lower) {
+        return false;
+    }
+    // The wrap hangs: it starts right of the label margin and lines up with
+    // the text after the label (or with an earlier wrap of the same item).
+    if lower.left < first.left + size * 0.8 {
+        return false;
+    }
+    let aligned_text = (lower.left - text_x).abs() <= (size * 0.6).max(4.0);
+    let aligned_prev = item.len() > 1 && (lower.left - last.left).abs() <= size * 0.5;
+    if !(aligned_text || aligned_prev) {
+        return false;
+    }
+    // The item's previous line runs to the measure; a short label line is
+    // not a wrapped item.
+    if last.right - first.left < size * 20.0 {
+        return false;
+    }
+    // A finished sentence does not take an uppercase line under it.
+    if sentence_end(last.text.trim_end())
+        && !lower.text.trim_start().starts_with(|ch: char| ch.is_ascii_lowercase())
+    {
+        return false;
+    }
+    lower.text.chars().any(|ch| ch.is_alphabetic())
+}
+
+fn merge_hanging_labeled_items(paragraphs: &mut Vec<Vec<VisualLine<'_>>>) {
+    loop {
+        let mut found = None;
+        'outer: for (i, item) in paragraphs.iter().enumerate() {
+            if item.is_empty() {
+                continue;
+            }
+            for (j, lower) in paragraphs.iter().enumerate() {
+                if i == j || lower.is_empty() {
+                    continue;
+                }
+                if hanging_labeled_continuation(item, &lower[0]) {
+                    found = Some((i, j));
+                    break 'outer;
+                }
+            }
+        }
+        let Some((i, j)) = found else {
+            break;
+        };
+        let tail = std::mem::take(&mut paragraphs[j]);
+        paragraphs[i].extend(tail);
+        paragraphs.retain(|para| !para.is_empty());
+    }
+}
+
 /// A sentence that ends at the bottom of a page continues in the next page's
 /// first body paragraph, including after a figure caption or a running header.
 fn stitch_page_continuations<'a>(
@@ -7086,6 +7345,12 @@ fn page_continuation(prev: &[VisualLine<'_>], next: &[VisualLine<'_>]) -> bool {
     if lower.page != upper.page + 1 {
         return false;
     }
+    // A new labeled item on the next page starts its own segment. A lead-in
+    // ending in a colon introduces the list below it; the first item on the
+    // following page may be the middle of that list.
+    if starts_separate_page_item(&upper.text, &lower.text) {
+        return false;
+    }
     // A numbered note at the bottom of the page is not the sentence that
     // continues above it. `4To illustrate…` must not claim `output values`.
     if marked_footnote(prev) {
@@ -7136,6 +7401,19 @@ fn page_continuation(prev: &[VisualLine<'_>], next: &[VisualLine<'_>]) -> bool {
         return false;
     }
     prose_continues(upper, lower) || list_carries_over(prev, lower)
+}
+
+fn starts_separate_page_item(upper: &str, lower: &str) -> bool {
+    let lower = lower.trim_start();
+    if labeled_item_text_start(lower).is_some() {
+        return true;
+    }
+    let upper = upper.trim_end();
+    (upper.ends_with(':') || upper.ends_with('：'))
+        && (enumerated_label_text_start(lower).is_some()
+            || numbered_item_body(lower).is_some()
+            || (starts_with_list_marker(lower)
+                && lower.chars().nth(1).is_some_and(char::is_whitespace)))
 }
 
 fn column_continuation(prev: &[VisualLine<'_>], next: &[VisualLine<'_>]) -> bool {
@@ -20653,5 +20931,194 @@ mod hyphen_model_names {
             !segs.iter().any(|s| s.text.contains("We measured") && s.text.contains("diameter across samples")),
             "wide-spaced prose with superscript citations should retain its previous segmentation: {segs:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod w3_title_and_list_tests {
+    use super::*;
+    use crate::glyph::{Glyph, GlyphSource, SourceKind};
+
+    fn add(
+        out: &mut Vec<Glyph>,
+        page: u32,
+        x: f32,
+        y: f32,
+        size: f32,
+        font: &str,
+        text: &str,
+    ) {
+        for ch in text.chars() {
+            let id = out.len() as u32;
+            let w = size * 0.6;
+            let left = x + (out.iter().rev().take_while(|g| {
+                g.page_index == page && (g.matrix[5] - y).abs() < 0.1
+            }).count() as f32) * w;
+            out.push(Glyph {
+                id,
+                page_index: page,
+                unicode: ch.to_string(),
+                unmapped: false,
+                char_code: vec![b'A'],
+                gid: None,
+                font_resource: "F1".into(),
+                font_name: font.into(),
+                font_object: None,
+                font_size: size,
+                matrix: [size, 0.0, 0.0, size, left, y],
+                bbox: [left, y - size * 0.2, left + w, y + size * 0.8],
+                advance: [w, 0.0],
+                fill_color: crate::color::Color::black(),
+                stroke_color: crate::color::Color::black(),
+                render_mode: 0,
+                invisible: false,
+                clipped: false,
+                clip_uncertain: false,
+                vertical: false,
+                disposition: Default::default(),
+                source: GlyphSource {
+                    kind: SourceKind::PageContent,
+                    object_id: None,
+                    stream_index: 0,
+                    operator_index: 0,
+                    byte_start: 0,
+                    byte_end: 1,
+                    resource_name: Some("F1".into()),
+                },
+            });
+        }
+    }
+
+    fn centered(out: &mut Vec<Glyph>, y: f32, size: f32, font: &str, text: &str) {
+        let width = text.chars().count() as f32 * size * 0.6;
+        add(out, 0, 306.0 - width / 2.0, y, size, font, text);
+    }
+
+    fn texts(glyphs: &[Glyph]) -> Vec<String> {
+        segment_glyphs(glyphs)
+            .into_iter()
+            .map(|s| s.text.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    #[test]
+    fn centered_display_title_merges_capitalized_wrap_but_not_authors() {
+        let mut g = Vec::new();
+        centered(&mut g, 700.0, 16.0, "Times-Bold", "Learning Robust Representations for Autonomous");
+        centered(&mut g, 680.0, 16.0, "Times-Bold", "Robots");
+        centered(&mut g, 652.0, 12.0, "Times-Bold", "Alice Smith and Bob Jones");
+        centered(&mut g, 632.0, 12.0, "Times-Bold", "Example University");
+        centered(&mut g, 590.0, 12.0, "Times-Bold", "Abstract");
+        add(&mut g, 0, 72.0, 570.0, 10.0, "Times-Roman",
+            "This paper studies how robots learn to perform tasks in unfamiliar environments.");
+        let t = texts(&g);
+        assert!(t.iter().any(|s| s == "Learning Robust Representations for Autonomous Robots"), "{t:?}");
+        assert!(!t.iter().any(|s| s.contains("Alice Smith")), "{t:?}");
+        assert!(!t.iter().any(|s| s.contains("Robots") && (s.contains("Alice") || s.contains("Abstract"))), "{t:?}");
+    }
+
+    #[test]
+    fn title_merge_requires_matching_type_and_separates_author_rows() {
+        let make = |size: f32, font: &str, y: f32, text: &str, page: u32| {
+            let mut g = Vec::new();
+            centered(&mut g, 700.0, 16.0, "Times-Bold", "Learning Robust Representations for Autonomous");
+            centered(&mut g, y, size, font, text);
+            for glyph in &mut g {
+                glyph.page_index = page;
+            }
+            let split = g.iter().position(|x| x.matrix[5] < 690.0).unwrap();
+            let upper = visual_line(g[..split].iter().collect());
+            let lower = visual_line(g[split..].iter().collect());
+            centered_title_wrap(&upper, &lower)
+        };
+        assert!(make(16.0, "Times-Bold", 680.0, "Robots", 0));
+        assert!(!make(12.0, "Times-Bold", 680.0, "Alice Smith", 0));
+        assert!(!make(16.0, "Times-Roman", 680.0, "Alice Smith", 0));
+        assert!(!make(16.0, "Times-Bold", 650.0, "Alice Smith", 0));
+        assert!(!make(16.0, "Times-Bold", 680.0, "Alice, Bob", 0));
+        assert!(!make(16.0, "Times-Bold", 680.0, "alice@example.org", 0));
+        assert!(!make(16.0, "Times-Bold", 680.0, "Robots", 1));
+    }
+
+    fn list_document() -> Vec<Glyph> {
+        let mut g = Vec::new();
+        let f = "Times-Roman";
+        add(&mut g, 0, 124.0, 260.0, 10.0, f,
+            "RQ1. How does the harmful reply rate of language models compare with");
+        add(&mut g, 0, 154.0, 248.0, 10.0, f, "the rate on the same prompts in English?");
+        add(&mut g, 0, 124.0, 232.0, 10.0, f,
+            "RQ2. How do generation failures and explicit instructions affect the");
+        add(&mut g, 0, 154.0, 220.0, 10.0, f, "behaviour of models on translated prompts?");
+        add(&mut g, 0, 136.0, 196.0, 10.0, f, "The corresponding research objectives are as follows:");
+        add(&mut g, 0, 124.0, 180.0, 10.0, f,
+            "RO1. To construct a parallel benchmark of harmful prompts written in");
+        add(&mut g, 0, 154.0, 168.0, 10.0, f, "several languages.");
+        add(&mut g, 1, 124.0, 700.0, 10.0, f,
+            "RO2. To estimate harmful and refusal rates for several language models");
+        add(&mut g, 1, 154.0, 688.0, 10.0, f, "with calibrated confidence intervals.");
+        g
+    }
+
+    #[test]
+    fn hanging_labeled_items_merge_and_keep_cross_page_reading_order() {
+        let t = texts(&list_document());
+        let expected = [
+            "RQ1. How does the harmful reply rate of language models compare with the rate on the same prompts in English?",
+            "RQ2. How do generation failures and explicit instructions affect the behaviour of models on translated prompts?",
+            "The corresponding research objectives are as follows:",
+            "RO1. To construct a parallel benchmark of harmful prompts written in several languages.",
+            "RO2. To estimate harmful and refusal rates for several language models with calibrated confidence intervals.",
+        ];
+        let mut last = 0;
+        for (n, e) in expected.iter().enumerate() {
+            let pos = t.iter().position(|s| s == e).unwrap_or_else(|| panic!("missing {e:?} in {t:?}"));
+            if n > 0 {
+                assert!(pos > last, "wrong order: {t:?}");
+            }
+            last = pos;
+        }
+    }
+
+    #[test]
+    fn reference_initials_are_not_hanging_list_labels() {
+        for text in [
+            "J. Futoma wrote about clinical prediction.",
+            "D. W. Aha introduced instance based learning.",
+            "Lewis described retrieval augmented generation.",
+            "(a) A panel caption inside a figure.",
+            "RQ1.Without a separating space",
+        ] {
+            assert_eq!(labeled_item_text_start(text), None, "{text}");
+        }
+        assert_eq!(&"RQ1. Which method works?"[labeled_item_text_start("RQ1. Which method works?").unwrap()..], "Which method works?");
+        assert!(labeled_item_text_start("RO2) Estimate the failure rate.").is_some());
+
+        let mut g = Vec::new();
+        add(&mut g, 0, 100.0, 200.0, 10.0, "Times-Roman",
+            "J. Futoma and another author wrote a detailed study of clinical prediction");
+        add(&mut g, 0, 118.0, 188.0, 10.0, "Times-Roman", "in hospital records.");
+        let upper_count = g.iter().filter(|x| x.matrix[5] == 200.0).count();
+        let item = vec![visual_line(g[..upper_count].iter().collect())];
+        let lower = visual_line(g[upper_count..].iter().collect());
+        assert!(!hanging_labeled_continuation(&item, &lower));
+    }
+
+    #[test]
+    fn page_boundary_never_joins_a_new_list_item() {
+        let check = |upper: &str, lower: &str| {
+            let mut g = Vec::new();
+            add(&mut g, 0, 124.0, 120.0, 10.0, "Times-Roman", upper);
+            add(&mut g, 1, 124.0, 700.0, 10.0, "Times-Roman", lower);
+            let split = g.iter().position(|x| x.page_index == 1).unwrap();
+            page_continuation(
+                &[visual_line(g[..split].iter().collect())],
+                &[visual_line(g[split..].iter().collect())],
+            )
+        };
+        assert!(!check("The corresponding research objectives are as follows:", "RO2. To estimate the failure rates of several models."));
+        assert!(!check("The corresponding research objectives are as follows:", "(b) Estimate the failure rates of several models."));
+        assert!(!check("The corresponding research objectives are as follows:", "2. Estimate the failure rates of several models."));
+        assert!(check("We measure the agreement between the human labels and", "the labels produced by an automatic language model judge."));
+        assert!(check("RO2. To estimate harmful and refusal rates for several", "language models with calibrated confidence intervals."));
     }
 }
