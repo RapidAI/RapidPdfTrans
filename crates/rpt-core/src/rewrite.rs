@@ -13445,7 +13445,9 @@ fn audit_display_formulas(
         let mut band: Vec<&Glyph> = Vec::new();
         let flush = |band: &mut Vec<&Glyph>, notes: &mut Vec<(Option<u32>, String)>| {
             if band.len() >= 4 {
-                notes.extend(display_runs(page, band, drawn, shifts));
+                let size = band.iter().map(|g| g.font_size).fold(1.0f32, f32::max);
+                let edges = column_left_edges(extraction, page, size);
+                notes.extend(display_runs_in(page, band, drawn, shifts, &edges));
             }
             band.clear();
         };
@@ -13465,11 +13467,12 @@ fn audit_display_formulas(
     notes
 }
 
-fn display_runs(
+fn display_runs_in(
     page: u32,
     band: &[&Glyph],
     drawn: &[Drawn],
     shifts: &[ListingShift],
+    edges: &[f32],
 ) -> Vec<(Option<u32>, String)> {
     let mut notes = Vec::new();
     let mut run: Vec<&Glyph> = Vec::new();
@@ -13492,7 +13495,19 @@ fn display_runs(
             let gutter = gap > prev.font_size.max(1.0)
                 && is_math_font(&glyph.font_name)
                 && !run.iter().any(|glyph| is_math_font(&glyph.font_name));
-            if gap > prev.font_size.max(1.0) * 8.0 || gutter {
+            // The right column's `o` (x 345) is 67pt past the left column's
+            // display `J = ∑…`, under eight ems, so it joined that run. The
+            // display rose 11pt with the shorter paragraph above it and the
+            // unmoved `o` made the run look split by 13.9pt (44887 p4).
+            let run_right = run
+                .iter()
+                .map(|g| glyph_paint_right(g))
+                .fold(f32::MIN, f32::max);
+            let column_break = gap > prev.font_size.max(1.0) * 2.0
+                && !is_math_font(&glyph.font_name)
+                && glyph.matrix[4] > run_right
+                && edges.iter().any(|edge| (glyph.matrix[4] - edge).abs() <= 2.0);
+            if gap > prev.font_size.max(1.0) * 8.0 || gutter || column_break {
                 flush_run(&mut run, &mut notes);
                 word.clear();
             }
@@ -23623,6 +23638,24 @@ fn compose_bold_run_in(
     Some((body_key, painted, 0.0, first_y, None))
 }
 
+thread_local! {
+    static RUN_IN_REFLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct RunInReflowScope(bool);
+
+impl RunInReflowScope {
+    fn new() -> Self {
+        Self(RUN_IN_REFLOW.with(|flag| flag.replace(true)))
+    }
+}
+
+impl Drop for RunInReflowScope {
+    fn drop(&mut self) {
+        RUN_IN_REFLOW.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Rewrap a run-in body as one paragraph whose first line starts at `x`,
 /// after the label. `None` keeps the slid source line breaks.
 #[allow(clippy::too_many_arguments)]
@@ -23636,6 +23669,7 @@ fn reflow_run_in_body(
     embedded: &[(String, SubsetFont)],
     shifts: &mut Vec<ListingShift>,
 ) -> Option<Vec<Drawn>> {
+    let _run_in_scope = RunInReflowScope::new();
     let page = drawn.get(*body_indices.first()?)?.page;
     let piece = body_piece(page, body_key, body_indices, drawn, extraction, by_id);
     let piece = piece?;
@@ -25619,12 +25653,37 @@ fn shift_inserts(
     // trimmed. Bailing out lost `ε_EV` seated after `因此`, and every later
     // hole of the paragraph took its neighbour's formula.
     let leading_kept = line.text.starts_with(&chars.iter().collect::<String>());
+    // ` 一致。令 ` is a slice between two formulas: `plain_trim` dropped the
+    // space on both sides, so the indices no longer line up and the slice
+    // was skipped. `E ∼ S` seated right after `令`, at the end of its line,
+    // lost its hole, and the rewrapped line ran past the column (48428 p3).
+    let trimmed_both = !leading_kept
+        && RUN_IN_REFLOW.with(|flag| flag.get())
+        && line.widths.len() > chars.len()
+        && line.text.trim_matches(|ch: char| ch.is_ascii_whitespace())
+            == chars.iter().collect::<String>();
+    let lead = if trimmed_both {
+        line.text.chars().take_while(|ch| ch.is_ascii_whitespace()).count()
+    } else {
+        0
+    };
     if chars.is_empty()
-        || line.widths.len() < chars.len()
-        || (line.widths.len() != chars.len() && !leading_kept)
+        || line.widths.len() < chars.len() + lead
+        || (line.widths.len() != chars.len() && !leading_kept && !trimmed_both)
     {
         return Vec::new();
     }
+    let origin_at = |index: usize| -> f32 {
+        if lead == 0 {
+            return char_origin(line, chars, index);
+        }
+        let mut x = line.x;
+        for cursor in 0..(index + lead).min(line.widths.len()) {
+            x += line.widths[cursor];
+            x += line.gaps.get(cursor).copied().unwrap_or(0.0);
+        }
+        x
+    };
     let size = line.size.max(1.0);
     let mut holes = Vec::new();
     let mut cursor = 0usize;
@@ -25637,7 +25696,7 @@ fn shift_inserts(
         while cursor < chars.len() && chars[cursor] == '\u{3000}' {
             cursor += 1;
         }
-        holes.push(char_origin(line, chars, start));
+        holes.push(origin_at(start));
     }
     let mut inserts = Vec::new();
     for shift in shifts {
@@ -25657,7 +25716,7 @@ fn shift_inserts(
             continue;
         }
         let mut at = (0..chars.len())
-            .find(|index| char_origin(line, chars, *index) + line.widths[*index] * 0.5 >= left)
+            .find(|index| origin_at(*index) + line.widths[*index + lead] * 0.5 >= left)
             .unwrap_or(chars.len());
         // `t⟦′ⱼ⟧`: the words after the scripts were spread once they were
         // seated, and the letter they hang on moved past their x. Scripts
@@ -28013,6 +28072,70 @@ struct RuleMove {
     dy: f32,
 }
 
+/// The equation number standing alone to the right of a display moves with it.
+fn lifted_display_number(
+    drawn: &[Drawn],
+    extraction: &Extraction,
+    used: &HashSet<u32>,
+    page: u32,
+    y: f32,
+    size: f32,
+    ids: &[u32],
+) -> Vec<u32> {
+    let set: HashSet<u32> = ids.iter().copied().collect();
+    let right = ids
+        .iter()
+        .filter_map(|id| extraction.glyph(*id))
+        .map(glyph_paint_right)
+        .fold(f32::MIN, f32::max);
+    if !right.is_finite() || right == f32::MIN {
+        return Vec::new();
+    }
+    let mut row: Vec<&Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|g| {
+            g.page_index == page
+                && !g.invisible
+                && !g.unicode.trim().is_empty()
+                && !set.contains(&g.id)
+                && (g.matrix[5] - y).abs() <= size * 0.3
+                && g.matrix[4] >= right - 0.5
+        })
+        .collect();
+    row.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    let Some(first) = row.first().copied() else {
+        return Vec::new();
+    };
+    let mut group = vec![first];
+    for g in &row[1..] {
+        let prev = group[group.len() - 1];
+        if g.matrix[4] - glyph_paint_right(prev) > size {
+            break;
+        }
+        group.push(g);
+    }
+    let text: String = group.iter().map(|g| g.unicode.trim()).collect();
+    if !equation_number_text(&text)
+        || group.iter().any(|g| used.contains(&g.id))
+        || first.matrix[4] - right < size
+        || first.matrix[4] - right > size * 25.0
+    {
+        return Vec::new();
+    }
+    let blocked = drawn.iter().any(|line| {
+        line.page == page
+            && !line.text.trim().is_empty()
+            && (line.y - y).abs() <= size * 0.5
+            && line_ink_right(line) > right + size * 0.5
+            && line.x < first.matrix[4]
+    });
+    if blocked {
+        return Vec::new();
+    }
+    group.iter().map(|g| g.id).collect()
+}
+
 /// The Chinese sentence of a definition is one line. The display equation
 /// stays on the source baseline, a blank English wrap below it. Move the
 /// equation up so the gap is the one under the lower source line.
@@ -28251,6 +28374,9 @@ fn lift_display_formulas(
             // Left behind, a gap of four lines opened inside the equation.
             line_ids.extend(display_rows_below(
                 extraction, &used, page, display_y, size, left, right,
+            ));
+            line_ids.extend(lifted_display_number(
+                drawn, extraction, &used, page, display_y, size, &line_ids,
             ));
             line_ids.sort_unstable();
             line_ids.dedup();
@@ -58684,5 +58810,151 @@ mod w2_p0_accent_tests {
         assert_eq!(blocks[0].kept_ids, vec![1, 2, 3]);
         assert!((blocks[0].left - 124.7).abs() < 0.1);
     }
+
+
+    fn draw_for_test(page: u32, x: f32, y: f32, size: f32, text: &str) -> Drawn {
+        let n = text.chars().count();
+        Drawn {
+            page,
+            x,
+            y,
+            size,
+            color: Color::gray(0.0),
+            cids: vec![1; n],
+            resource: "RPT0".to_string(),
+            skew: 0.0,
+            text: text.to_string(),
+            glyph_ids: Vec::new(),
+            widths: vec![size; n],
+            gaps: vec![0.0; n.saturating_sub(1)],
+            supers: vec![false; n],
+            sup_scale: 0.0,
+            sup_rise: 0.0,
+        }
+    }
+
+    fn extraction_for_test(glyphs: Vec<Glyph>) -> Extraction {
+        Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs,
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_slice_trimmed_on_both_sides_still_reopens_a_seated_formula_hole() {
+        let _run_in_scope = RunInReflowScope::new();
+        // ` 一致。令 `: plain_trim dropped the space on both sides.
+        let mut line = draw_for_test(0, 100.0, 200.0, 10.0, " 一致。令 ");
+        line.widths = vec![3.0, 10.0, 10.0, 10.0, 10.0, 3.0];
+        line.gaps = vec![0.0; 5];
+        let chars: Vec<char> = "一致。令".chars().collect();
+        // `E` seated right after `令`, whose right edge is 100+3+40 = 143.
+        let mut formula = body_glyph(7, 144.0, 200.0, 10.0, "E");
+        formula.font_name = "CMMI10".into();
+        let extraction = extraction_for_test(vec![formula]);
+        let shift = ListingShift {
+            page: 0,
+            ids: vec![7],
+            dx: 0.0,
+            dy: 0.0,
+            host_y: 200.0,
+        };
+        let inserts = shift_inserts(&line, &chars, &extraction, &[shift]);
+        assert_eq!(inserts.len(), 1, "the seated formula must get its hole back");
+        assert_eq!(inserts[0].0, chars.len());
+    }
+
+    #[test]
+    fn a_display_run_stops_at_the_next_column_edge() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        // Left-column display `J = a + b + c`, lifted 11pt with its paragraph.
+        let mut shifts = Vec::new();
+        for (i, ch) in "J=a+b+c".chars().enumerate() {
+            let mut g = body_glyph(id, 68.0 + i as f32 * 8.0, 237.9, 10.0, &ch.to_string());
+            g.font_name = "CMMI10".into();
+            shifts.push(ListingShift {
+                page: 0,
+                ids: vec![id],
+                dx: 0.0,
+                dy: 11.0,
+                host_y: 237.9,
+            });
+            glyphs.push(g);
+            id += 1;
+        }
+        // Right column starts at x 307; its lines begin there on several rows.
+        for row in 0..4 {
+            for (i, ch) in "other".chars().enumerate() {
+                glyphs.push(body_glyph(
+                    id,
+                    307.0 + i as f32 * 5.0,
+                    300.0 + row as f32 * 12.0,
+                    10.0,
+                    &ch.to_string(),
+                ));
+                id += 1;
+            }
+        }
+        // The right column's `o` shares the display's source baseline, 67pt away.
+        glyphs.push(body_glyph(id, 307.0, 235.0, 10.0, "o"));
+        let extraction = extraction_for_test(glyphs);
+        let notes = audit_display_formulas(&[], &extraction, &shifts);
+        assert!(
+            notes.is_empty(),
+            "the other column's letter is not part of the display: {notes:?}"
+        );
+        // A real split inside the display is still reported.
+        shifts[3].dy = 0.0;
+        let notes = audit_display_formulas(&[], &extraction, &shifts);
+        assert!(
+            notes.iter().any(|(_, note)| note.contains("display formula split")),
+            "an intra-formula split must still be reported: {notes:?}"
+        );
+    }
+
+
+    #[test]
+    fn a_lifted_display_carries_its_equation_number() {
+        let mut glyphs = vec![body_glyph(1, 72.0, 490.0, 10.0, "defined")];
+        for (i, ch) in ["A", "=", "B", "+", "C", "+", "D"].iter().enumerate() {
+            let mut g = body_glyph(i as u32 + 2, 100.0 + i as f32 * 15.0, 460.0, 10.0, ch);
+            g.font_name = "CMMI10".into();
+            glyphs.push(g);
+        }
+        for (i, ch) in ["(", "2", "1", ")"].iter().enumerate() {
+            glyphs.push(body_glyph(20 + i as u32, 270.0 + i as f32 * 5.0, 460.0, 10.0, ch));
+        }
+        for (i, ch) in ["o", "t", "h"].iter().enumerate() {
+            glyphs.push(body_glyph(30 + i as u32, 320.0 + i as f32 * 5.0, 460.0, 10.0, ch));
+        }
+        let extraction = extraction_for_test(glyphs);
+        let ids: Vec<u32> = (2..=8).collect();
+        assert_eq!(
+            lifted_display_number(&[], &extraction, &HashSet::default(), 0, 460.0, 10.0, &ids),
+            vec![20, 21, 22, 23]
+        );
+        let mut host = draw_for_test(0, 72.0, 510.0, 10.0, "给定集合它们的笛卡尔积定义为");
+        host.glyph_ids = vec![1];
+        let mut drawn = vec![host];
+        let mut shifts = Vec::new();
+        lift_display_formulas(&mut drawn, &extraction, &mut shifts, &HashSet::default());
+        let offset = |id: u32| {
+            shifts
+                .iter()
+                .find(|shift| shift.ids.contains(&id))
+                .map(|shift| shift.dy)
+                .unwrap_or(0.0)
+        };
+        assert!(offset(2) > 0.0, "the display should rise");
+        for id in 20..=23 {
+            assert!((offset(id) - offset(2)).abs() < 0.01, "equation number moved apart");
+        }
+        assert_eq!(offset(30), 0.0, "the next column must stay");
+    }
+
 
 }
