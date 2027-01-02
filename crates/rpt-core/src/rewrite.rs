@@ -2224,6 +2224,28 @@ fn painted_formula_collisions(drawn: &[Drawn], painted: &Extraction, source: &Ex
     out
 }
 
+/// A wide accent is seated when a letter or digit lies directly beneath its
+/// center. A detached accent means the surrounding formula was rearranged.
+fn accent_is_seated(accent: &Glyph, page: &[&Glyph]) -> bool {
+    let size = accent.font_size.abs().max(1.0);
+    let center = (accent.bbox[0] + accent.bbox[2]) * 0.5;
+    page.iter().any(|g| {
+        !std::ptr::eq(*g, accent)
+            && !wide_extension_accent(g)
+            && g.unicode.chars().any(|c| c.is_alphanumeric() && !is_han_char(c))
+            && (g.matrix[5] - accent.matrix[5]).abs() <= size * 0.2
+            && center >= g.bbox[0].min(g.bbox[2]) - size * 0.05
+            && center <= g.bbox[0].max(g.bbox[2]) + size * 0.05
+    })
+}
+
+fn wide_extension_accent(glyph: &Glyph) -> bool {
+    extension_font(&glyph.font_name)
+        && glyph.matrix[1].abs() <= 0.01
+        && glyph.matrix[2].abs() <= 0.01
+        && glyph.char_code.first().is_some_and(|c| (0x62..=0x67).contains(c))
+}
+
 fn painted_ink_collisions(
     drawn: &[Drawn],
     painted: &Extraction,
@@ -2255,6 +2277,35 @@ fn painted_ink_collisions(
         })
     };
     let han = |text: &str| text.chars().any(is_han_char);
+    let mut painted_by_page: HashMap<u32, Vec<&Glyph>> = HashMap::default();
+    let mut source_by_page: HashMap<u32, Vec<&Glyph>> = HashMap::default();
+    let mut damaged_accent_pages: HashSet<u32> = HashSet::default();
+    if painted.glyphs.iter().any(wide_extension_accent) {
+        for g in &painted.glyphs {
+            if !unpainted_glyph(g) {
+                painted_by_page.entry(g.page_index).or_default().push(g);
+            }
+        }
+        for g in &source.glyphs {
+            if !unpainted_glyph(g) {
+                source_by_page.entry(g.page_index).or_default().push(g);
+            }
+        }
+        for (&page, glyphs) in &painted_by_page {
+            let detached = glyphs.iter().filter(|g| wide_extension_accent(g) && !accent_is_seated(g, glyphs)).count();
+            if detached == 0 {
+                continue;
+            }
+            let original = source_by_page.get(&page).map(Vec::as_slice).unwrap_or(&[]);
+            let before = original.iter().filter(|g| wide_extension_accent(g) && !accent_is_seated(g, original)).count();
+            let count = glyphs.iter().filter(|g| wide_extension_accent(g)).count();
+            let original_count = original.iter().filter(|g| wide_extension_accent(g)).count();
+            if detached > before || count < original_count {
+                damaged_accent_pages.insert(page);
+            }
+        }
+    }
+
     let drawn_face = |glyph: &Glyph| glyph.font_name.contains("RPTCJK");
     let mut boxes: Vec<(&Glyph, [f32; 4])> = Vec::new();
     for glyph in &painted.glyphs {
@@ -2265,7 +2316,15 @@ fn painted_ink_collisions(
         if glyph.unicode.trim().is_empty() && !font.contains("CMEX") && !font.contains("WASY") {
             continue;
         }
-        let [x0, y0, x1, y1] = ink_box(glyph);
+        let [x0, y0, x1, y1] = if wide_extension_accent(glyph)
+            && !damaged_accent_pages.contains(&glyph.page_index)
+            && accent_is_seated(glyph, painted_by_page.get(&glyph.page_index).map(Vec::as_slice).unwrap_or(&[]))
+        {
+            let b = glyph.bbox;
+            [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]
+        } else {
+            ink_box(glyph)
+        };
         if x1 - x0 < 0.5 || y1 - y0 < 0.5 {
             continue;
         }
@@ -14881,6 +14940,13 @@ fn coverage_fallbacks(ch: char) -> &'static [char] {
         // symbol uncovered used to keep the whole optimizer paragraph in
         // English and then redraw it without its word spaces.
         '\u{03F5}' => &['ε', 'e'],
+        // Greek variants: the base letter is the same mathematical letter.
+        '\u{03D1}' => &['θ'],
+        '\u{03D6}' => &['π'],
+        '\u{03F0}' => &['κ'],
+        '\u{03F1}' => &['ρ'],
+        '\u{03C2}' => &['σ'],
+        '\u{03F4}' => &['Θ'],
         '\u{02C6}' => &['^'],
         // Transpose tack in `(θ − θt)⊤Λ`. Noto Serif CJK has ⊥ (U+22A5) and
         // not ⊤. One missing tack left the weight-space paragraph in English.
@@ -57272,4 +57338,163 @@ mod p1c_overlap_and_fallback_tests {
         assert!(!is_figure_panel_audit_source("(ms) Model Meas."));
     }
 
+}
+
+#[cfg(test)]
+mod w2_p0_accent_tests {
+    use super::*;
+
+    fn body_glyph(id: u32, x: f32, y: f32, size: f32, ch: &str) -> Glyph {
+        Glyph {
+            id,
+            page_index: 0,
+            unicode: ch.to_string(),
+            unmapped: false,
+            char_code: ch.as_bytes().to_vec(),
+            gid: None,
+            font_resource: "F1".to_string(),
+            font_name: "Times-Roman".to_string(),
+            font_object: None,
+            font_size: size,
+            matrix: [size, 0.0, 0.0, size, x, y],
+            bbox: [x, y - 1.0, x + size * 0.5, y + size * 0.8],
+            advance: [size * 0.5, 0.0],
+            fill_color: Color::gray(0.0),
+            stroke_color: Color::gray(0.0),
+            render_mode: 0,
+            invisible: false,
+            clipped: false,
+            clip_uncertain: false,
+            vertical: false,
+            disposition: Disposition::Pending,
+            source: GlyphSource {
+                kind: SourceKind::PageContent,
+                object_id: None,
+                stream_index: 0,
+                operator_index: 0,
+                byte_start: 0,
+                byte_end: 1,
+                resource_name: Some("F1".to_string()),
+            },
+        }
+    }
+
+    fn make_draw(page: u32, x: f32, y: f32, size: f32, text: &str, ids: Vec<u32>) -> Drawn {
+        let n = text.chars().count();
+        Drawn {
+            page,
+            x,
+            y,
+            size,
+            color: Color::gray(0.0),
+            cids: vec![1; n],
+            resource: "RPT0".to_string(),
+            skew: 0.0,
+            text: text.to_string(),
+            glyph_ids: ids,
+            widths: vec![size; n],
+            gaps: vec![0.0; n.saturating_sub(1)],
+            supers: vec![false; n],
+            sup_scale: 0.0,
+            sup_rise: 0.0,
+        }
+    }
+
+    fn extraction(glyphs: Vec<Glyph>) -> Extraction {
+        Extraction {
+            coordinate_space: "user",
+            pages: Vec::new(),
+            glyphs,
+            regions: Vec::new(),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn accent(id: u32, x: f32, y: f32, code: u8) -> Glyph {
+        let mut g = body_glyph(id, x, y, 10.0, "");
+        g.unmapped = true;
+        g.font_name = "ABCDEF+CMEX10".into();
+        g.char_code = vec![code];
+        g
+    }
+
+    fn math_x(id: u32, x: f32, y: f32) -> Glyph {
+        let mut g = body_glyph(id, x, y, 10.0, "x");
+        g.font_name = "ABCDEF+CMMI10".into();
+        g
+    }
+
+    fn collisions(upper: Glyph, base: Option<Glyph>, chinese_y: f32) -> Vec<Collision> {
+        let mut source = vec![body_glyph(10, 200.0, 400.0, 10.0, "a")];
+        let mut chinese = body_glyph(20, 100.0, chinese_y, 10.0, "中");
+        chinese.font_name = "RPTCJK-RPT0".into();
+        chinese.bbox = [100.0, chinese_y - 2.0, 110.0, chinese_y + 8.0];
+        let mut painted = vec![chinese];
+        for glyphs in [&mut source, &mut painted] {
+            glyphs.push(upper.clone());
+            if let Some(base) = &base {
+                glyphs.push(base.clone());
+            }
+        }
+        let drawn = vec![make_draw(0, 100.0, chinese_y, 10.0, "中", vec![10])];
+        painted_ink_collisions(&drawn, &extraction(painted), &extraction(source))
+    }
+
+    #[test]
+    fn seated_wide_accents_do_not_collide_with_the_line_below() {
+        for code in 0x62..=0x67 {
+            let hits = collisions(accent(1, 102.0, 411.0, code), Some(math_x(2, 102.0, 411.0)), 400.0);
+            assert!(hits.is_empty(), "accent {code:#x}: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn large_operators_and_real_accent_overprints_still_collide() {
+        // A summation hangs below its origin.
+        let sum = collisions(accent(1, 102.0, 411.0, 0x50), Some(math_x(2, 102.0, 411.0)), 400.0);
+        assert!(!sum.is_empty());
+        // Chinese painted directly over a hat is still an overlap.
+        let over = collisions(accent(1, 102.0, 400.0, 0x62), Some(math_x(2, 102.0, 400.0)), 400.0);
+        assert!(!over.is_empty());
+    }
+
+    #[test]
+    fn a_detached_accent_keeps_the_conservative_fallback() {
+        let detached = collisions(accent(1, 102.0, 411.0, 0x62), None, 400.0);
+        assert!(!detached.is_empty());
+
+        // A seated hat on the same page as another, newly detached hat also
+        // keeps the conservative check.
+        let hat = accent(1, 102.0, 411.0, 0x62);
+        let base = math_x(2, 102.0, 411.0);
+        let mut chinese = body_glyph(20, 100.0, 400.0, 10.0, "中");
+        chinese.font_name = "RPTCJK-RPT0".into();
+        chinese.bbox = [100.0, 398.0, 110.0, 408.0];
+        let source = extraction(vec![
+            body_glyph(10, 200.0, 400.0, 10.0, "a"),
+            hat.clone(),
+            base.clone(),
+            accent(3, 300.0, 411.0, 0x62),
+            math_x(4, 300.0, 411.0),
+        ]);
+        let painted = extraction(vec![
+            chinese,
+            hat,
+            base,
+            accent(3, 330.0, 411.0, 0x62),
+            math_x(4, 300.0, 411.0),
+        ]);
+        let drawn = vec![make_draw(0, 100.0, 400.0, 10.0, "中", vec![10])];
+        assert!(!painted_ink_collisions(&drawn, &painted, &source).is_empty());
+    }
+
+    #[test]
+    fn missing_greek_variants_fall_back_to_the_same_letter() {
+        assert_eq!(coverage_fallbacks('ϑ'), &['θ']);
+        assert_eq!(coverage_fallbacks('ϖ'), &['π']);
+        assert_eq!(coverage_fallbacks('ϰ'), &['κ']);
+        assert_eq!(coverage_fallbacks('ϱ'), &['ρ']);
+        assert!(cover_with_fallbacks("ϑ".chars()).contains(&('θ' as u32)));
+        assert!(stand_ins('ϑ').contains(&'θ'));
+    }
 }
