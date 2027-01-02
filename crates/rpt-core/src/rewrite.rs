@@ -14989,6 +14989,10 @@ fn place_segments(
                 continue;
             }
             Some(mut lines) => {
+                // A symbol private-use glyph was named by a hole while the
+                // segment was laid out. Seat that glyph here as well.
+                let pua_holed = hole_symbol_pua(&text, &glyphs);
+                let text = pua_holed.as_str();
                 if text.contains('⟦') {
                     match lift_stack_placeholders(&mut lines, &glyphs, font, &text) {
                         Some(shifts) => {
@@ -19022,18 +19026,121 @@ fn mention_omitted_stacks(text: &str, glyphs: &[&Glyph]) -> String {
     chars.into_iter().collect()
 }
 
+/// A private-use glyph of a math or symbol face (script `L` from
+/// `STIXNonUnicode-Italic`, U+E238) inside a translated caption. The CJK
+/// face has no such glyph, and the bullet stand-in `■` painted a black box.
+/// Held as a hole at drawing time, the source glyph is seated instead.
+/// Dingbat faces and a mark that opens its line are list bullets and keep
+/// the old stand-in.
+fn symbol_pua_glyph(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
+    let mut chars = glyph.unicode.trim().chars();
+    let Some(ch) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() || !('\u{E000}'..='\u{F8FF}').contains(&ch) || glyph.invisible {
+        return false;
+    }
+    let name = &glyph.font_name;
+    if ["WINGDING", "DINGBAT", "WEBDING", "ZAPF"]
+        .iter()
+        .any(|needle| contains_ascii_upper(name, needle))
+    {
+        return false;
+    }
+    let symbol_face = is_math_font(name)
+        || ["STIX", "SYMBOL", "EUCLID", "MT EXTRA", "MTEXTRA"]
+            .iter()
+            .any(|needle| contains_ascii_upper(name, needle));
+    if !symbol_face || opens_source_line(glyph, glyphs) {
+        return false;
+    }
+    true
+}
+
+/// The glyph is the first ink on its source baseline.
+fn opens_source_line(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
+    let size = glyph.font_size.max(1.0);
+    !glyphs.iter().any(|other| {
+        other.id != glyph.id
+            && other.page_index == glyph.page_index
+            && !other.invisible
+            && !other.unicode.trim().is_empty()
+            && (other.matrix[5] - glyph.matrix[5]).abs() <= size * 0.5
+            && other.matrix[4] < glyph.matrix[4] - 0.1
+    })
+}
+
+/// Placeholder groups as drawing sees them: the segmentation groups, then
+/// one hole per symbol private-use glyph that no group holds. Appending
+/// keeps every saved index.
+fn drawing_placeholder_groups(glyphs: &[&Glyph], body: f32) -> Vec<Vec<u32>> {
+    let mut groups = placeholder_groups(glyphs, body);
+    let used: HashSet<u32> = groups.iter().flatten().copied().collect();
+    let mut extra: Vec<&Glyph> = glyphs
+        .iter()
+        .copied()
+        .filter(|glyph| !used.contains(&glyph.id) && symbol_pua_glyph(glyph, glyphs))
+        .collect();
+    extra.sort_by(|a, b| {
+        b.matrix[5]
+            .total_cmp(&a.matrix[5])
+            .then(a.matrix[4].total_cmp(&b.matrix[4]))
+    });
+    groups.extend(extra.into_iter().map(|glyph| vec![glyph.id]));
+    groups
+}
+
+/// Name each symbol private-use glyph the translation kept by a hole, so
+/// the original glyph is seated where the character stands.
+fn hole_symbol_pua(text: &str, glyphs: &[&Glyph]) -> String {
+    if !text
+        .chars()
+        .any(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch))
+    {
+        return text.to_string();
+    }
+    let body = prose_body_size(glyphs);
+    let base = placeholder_groups(glyphs, body);
+    let groups = drawing_placeholder_groups(glyphs, body);
+    if groups.len() == base.len() {
+        return text.to_string();
+    }
+    let by_id = glyph_index_refs(glyphs);
+    let mut slots: Vec<(char, usize)> = Vec::new();
+    for (index, group) in groups.iter().enumerate().skip(base.len()) {
+        if let Some(glyph) = group.first().and_then(|id| by_id.get(id)).map(|at| glyphs[*at]) {
+            if let Some(ch) = glyph.unicode.trim().chars().next() {
+                slots.push((ch, index));
+            }
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+            if let Some(at) = slots.iter().position(|(c, _)| *c == ch) {
+                let (_, index) = slots.remove(at);
+                out.push_str(&format!("\u{27E6}{index}\u{27E7}"));
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn expand_stack_placeholders(
     text: &str,
     glyphs: &[&Glyph],
     font: &SubsetFont,
 ) -> (String, HashMap<usize, f32>) {
     let completed = mention_omitted_stacks(text, glyphs);
-    let text = completed.as_str();
+    let holed = hole_symbol_pua(&completed, glyphs);
+    let text = holed.as_str();
     if !text.contains('⟦') || !font.has(0x3000) || !font.has(u32::from(b'0')) {
         return (text.to_string(), HashMap::default());
     }
     let body = prose_body_size(glyphs);
-    let mut stacks = placeholder_groups(glyphs, body);
+    let mut stacks = drawing_placeholder_groups(glyphs, body);
     // `⟨x,y⟦0⟧` names only `⟩∈`. Seat the opening letters with that atom
     // when drawing. Segmentation still sees the short hole, so a saved
     // translation keeps matching.
@@ -19360,7 +19467,7 @@ fn lift_stack_placeholders(
     translated: &str,
 ) -> Option<Vec<ListingShift>> {
     let body = prose_body_size(glyphs);
-    let mut stacks = placeholder_groups(glyphs, body);
+    let mut stacks = drawing_placeholder_groups(glyphs, body);
     absorb_ordered_pair_head(glyphs, body, &mut stacks);
     if stacks.is_empty() {
         return None;
@@ -20145,6 +20252,10 @@ fn layout_segment(
         return None;
     }
     let lifted = lifted_power_tokens(text, font);
+    // A symbol private-use glyph becomes `■` in `substitute_covered`.
+    // Name it by its hole first, so the source glyph is seated instead.
+    let pua_holed = hole_symbol_pua(text, glyphs);
+    let text = pua_holed.as_str();
     let covered = substitute_covered(text, font);
     let raw_mask = superscript_mask(&covered);
     let (normalized, _) = fullwidth_han_digits(&covered, &raw_mask, font);
@@ -25064,6 +25175,32 @@ fn append_piece_text(
 /// Lines of one piece that share a baseline. A subscript `0` drawn a point
 /// under `x` must go back into `x0`, and `连接` / `的输出` keep the formula
 /// that sits in the gap between them.
+/// An operator formula whose leading integer digits stayed in the text:
+/// the fractional part .6 and a multiplier, as in 4.6 times.
+fn fractional_multiplier_tail(ids: &[u32], extraction: &Extraction) -> bool {
+    let by_id = glyph_index(&extraction.glyphs);
+    let mut members: Vec<&Glyph> = ids
+        .iter()
+        .filter_map(|id| by_id.get(id).and_then(|index| extraction.glyphs.get(*index)))
+        .filter(|glyph| !glyph.unicode.trim().is_empty())
+        .collect();
+    members.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    let text: Vec<char> = members
+        .iter()
+        .flat_map(|glyph| glyph.unicode.trim().chars())
+        .collect();
+    if text.len() < 3 || !matches!(text[0], '.' | '．') || !text[1].is_ascii_digit() {
+        return false;
+    }
+    let mut at = 1;
+    while at < text.len() && text[at].is_ascii_digit() {
+        at += 1;
+    }
+    text.get(at).is_some_and(|ch| {
+        matches!(ch, '×' | '·' | '⋅' | '∗' | '*' | '%' | '+' | '−' | '/' | '=')
+    })
+}
+
 fn append_baseline_row(
     buf: &mut ReflowBuf,
     row: &[&Drawn],
@@ -25156,6 +25293,20 @@ fn append_baseline_row(
                     let fills_gap = painted_right > gap_left + size && painted < gap_left;
                     if (painted < gap_left - size * 0.4 && !fills_gap)
                         || painted > gap_right + size * 1.3
+                    {
+                        continue;
+                    }
+                    // `1⟦.9×⟧– 4⟦.6×⟧`: the slice `– 4` between the two holes
+                    // is short, so the 1.3 em reach past the gap also covered
+                    // the second hole, which starts inside that slice. Both
+                    // holes were written before `– 4`, and the line read
+                    // `1.9×.6×– 4`. The fractional tail of the decimal that
+                    // ends this slice belongs to the gap after it.
+                    if slice_index + 1 < slices.len()
+                        && chars.last().is_some_and(|ch| ch.is_ascii_digit())
+                        && painted > gap_right + size * 0.5
+                        && (painted + painted_right) * 0.5 > draw_ink_right(line) + size * 0.1
+                        && fractional_multiplier_tail(&shift.ids, extraction)
                     {
                         continue;
                     }
@@ -57755,6 +57906,86 @@ q\n1 0 0 1 120.056 265.599 cm\n[]0 d 0 J 0.398 w 0 0 m 15.047 0 l S\nQ\n"
         assert!(trailing_math_letter_right(&latin, 210.0, 230.0).is_none());
         assert!(trailing_math_letter_right(&line, 240.0, 260.0).is_none());
     }
+    fn drawn_slice(x: f32, right: f32, text: &str) -> Drawn {
+        let chars = text.chars().count();
+        Drawn {
+            page: 0,
+            x,
+            y: 700.0,
+            size: 10.0,
+            color: Color::black(),
+            cids: vec![1; chars],
+            resource: "F1".into(),
+            skew: 0.0,
+            text: text.into(),
+            glyph_ids: vec![10],
+            widths: vec![(right - x) / chars as f32; chars],
+            gaps: vec![0.0; chars.saturating_sub(1)],
+            supers: vec![false; chars],
+            sup_scale: 1.0,
+            sup_rise: 0.0,
+        }
+    }
+
+    fn span_glyph(id: u32, left: f32, right: f32, text: &str) -> Glyph {
+        let mut glyph = math_glyph(id, left, 700.0, text, true);
+        glyph.bbox = [left, 698.0, right, 708.0];
+        glyph.advance = [right - left, 0.0];
+        glyph
+    }
+
+    #[test]
+    fn a_decimal_multiplier_hole_stays_after_the_short_slice_before_it() {
+        // `1⟦.9×⟧– 4⟦.6×⟧`: `– 4` is short, and the second hole starts
+        // inside it. The 1.3 em reach of the gap before `– 4` must not
+        // pull that hole in front of the slice.
+        let first = drawn_slice(54.1, 103.3, "以1");
+        let middle = drawn_slice(118.6, 129.0, "– 4");
+        let last = drawn_slice(142.4, 206.9, "结束");
+        let extraction = page_extraction(vec![
+            span_glyph(1, 103.29, 108.0, "."),
+            span_glyph(2, 108.0, 113.0, "9"),
+            span_glyph(3, 113.0, 117.62, "×"),
+            span_glyph(4, 128.04, 133.0, "."),
+            span_glyph(5, 133.0, 138.0, "6"),
+            span_glyph(6, 138.0, 142.38, "×"),
+        ]);
+        let shifts = vec![
+            ListingShift { page: 0, ids: vec![1, 2, 3], dx: 0.0, dy: 0.0, host_y: 700.0 },
+            ListingShift { page: 0, ids: vec![4, 5, 6], dx: 0.0, dy: 0.0, host_y: 700.0 },
+        ];
+        let font = uniform_font("以1– 4结束0123456789\u{3000}");
+        let mut buf = ReflowBuf::new();
+        append_baseline_row(&mut buf, &[&first, &middle, &last], &extraction, &shifts, &font);
+        let text = buf.text.replace('\u{3000}', "");
+        assert_eq!(text, "以100– 401结束", "{text:?}");
+    }
+
+    #[test]
+    fn a_symbol_private_use_glyph_in_prose_is_a_drawing_hole() {
+        let mut word = math_glyph(1, 50.0, 700.0, "cell", false);
+        word.font_name = "DejaVuSans".into();
+        let mut script = math_glyph(2, 90.0, 700.0, "\u{E238}", true);
+        script.font_name = "STIXNonUnicode-Italic".into();
+        let star = math_glyph(3, 98.0, 700.0, "*", false);
+        let glyphs = [&word, &script, &star];
+        assert!(symbol_pua_glyph(&script, &glyphs));
+        let holed = hole_symbol_pua("单元格” | \u{E238}* = 0.006", &glyphs);
+        assert_eq!(holed, "单元格” | \u{27E6}0\u{27E7}* = 0.006");
+        // A dingbat bullet keeps the stand-in.
+        let mut bullet = math_glyph(4, 40.0, 680.0, "\u{F0B7}", false);
+        bullet.font_name = "Wingdings".into();
+        let item = math_glyph(5, 52.0, 680.0, "item", false);
+        let bullets = [&bullet, &item];
+        assert!(!symbol_pua_glyph(&bullet, &bullets));
+        assert_eq!(hole_symbol_pua("\u{F0B7}项目", &bullets), "\u{F0B7}项目");
+        // A symbol mark that opens its source line is a bullet too.
+        let mut lead = math_glyph(6, 40.0, 660.0, "\u{F06C}", true);
+        lead.font_name = "Symbol".into();
+        let rest = math_glyph(7, 52.0, 660.0, "item", false);
+        let leads = [&lead, &rest];
+        assert!(!symbol_pua_glyph(&lead, &leads));
+    }
 }
 
 #[cfg(test)]
@@ -58219,4 +58450,5 @@ mod w2_p0_accent_tests {
         assert_eq!(blocks[0].kept_ids, vec![1, 2, 3]);
         assert!((blocks[0].left - 124.7).abs() < 0.1);
     }
+
 }
