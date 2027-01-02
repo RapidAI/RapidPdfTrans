@@ -15350,6 +15350,17 @@ fn coverage_fallbacks(ch: char) -> &'static [char] {
         '\u{03C2}' => &['σ'],
         '\u{03F4}' => &['Θ'],
         '\u{02C6}' => &['^'],
+        // Combining accents a translator writes into the text (`p̂`, `Ç`).
+        // The CJK face has no combining marks, and one of them used to keep
+        // the whole paragraph in English. Use the spacing accent instead.
+        '\u{0300}' => &['\u{02CB}', '`'],
+        '\u{0301}' => &['\u{02CA}', '\''],
+        '\u{0302}' => &['\u{02C6}', '^'],
+        '\u{0303}' => &['\u{02DC}', '~'],
+        '\u{0304}' => &['\u{00AF}', '\u{02C9}'],
+        '\u{0307}' => &['\u{02D9}'],
+        '\u{0308}' => &['\u{00A8}'],
+        '\u{030C}' => &['\u{02C7}'],
         // Transpose tack in `(θ − θt)⊤Λ`. Noto Serif CJK has ⊥ (U+22A5) and
         // not ⊤. One missing tack left the weight-space paragraph in English.
         '\u{22A4}' => &['T'],
@@ -15706,6 +15717,12 @@ fn substitute_covered(text: &str, font: &SubsetFont) -> String {
         // A math mark with no ASCII stand-in. Dropping it keeps the
         // paragraph; leaving it used to reject every glyph as a math block.
         if uncovered_symbol(ch) {
+            continue;
+        }
+        // A combining mark with no covered spacing form (a cedilla in
+        // `Çiçek`). The base letter stays; dropping the mark keeps the
+        // paragraph instead of leaving all of it in English.
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
             continue;
         }
         out.push(ch);
@@ -42438,6 +42455,21 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_combining_accent_the_face_lacks_does_not_keep_the_paragraph() {
+        let mut codes: Vec<u32> = "p分布0123456789^Cicek,".chars().map(|ch| ch as u32).collect();
+        codes.push('中' as u32);
+        let font = box_ttf(&codes);
+        let subset = subset_ttf(&font, &cover_with_fallbacks("分布 p\u{0302} C\u{0327}".chars())).unwrap();
+        assert!(!subset.has(0x0302));
+        assert!(!subset.has(0x0327));
+        // The combining hat becomes a spacing caret.
+        assert_eq!(substitute_covered("分布 p\u{0302}", &subset), "分布 p^");
+        // A cedilla with no spacing stand-in is dropped; the letter stays.
+        assert_eq!(substitute_covered("C\u{0327}icek", &subset), "Cicek");
+        assert!(cover_with_fallbacks("\u{0302}".chars()).contains(&('^' as u32)));
+    }
+
     fn a_star_operator_uses_an_ascii_asterisk_when_the_face_lacks_it() {
         let font = box_ttf(&[0x4E2D, b'*' as u32]);
         let subset = subset_ttf(&font, &cover_with_fallbacks("中∗".chars())).unwrap();

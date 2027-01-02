@@ -9684,6 +9684,24 @@ fn title_page_author_block_glyphs(
             pending_mark_rows.push(row_idx);
             continue;
         }
+        // Elsevier-style letter marks (`a`, `b,1`) are set in a 10pt face,
+        // above the 9.5pt cap, on their own baseline just over the author
+        // names. Such a row is still a superscript row when it is smaller
+        // than the row right below it and sits within a superscript rise.
+        if row.max_size <= mark_size_cap
+            && is_letter_affiliation_mark_row(&row.joined_text)
+            && rows.get(row_idx + 1).is_some_and(|next| {
+                let rise = row.y - next.y;
+                row.max_size <= next.max_size * 0.85
+                    && rise > 0.0
+                    && rise <= next.max_size * 0.8
+                    && row.left <= next.right + 10.0
+                    && row.right >= next.left - 10.0
+            })
+        {
+            pending_mark_rows.push(row_idx);
+            continue;
+        }
 
         let row_texts: Vec<&str> = row
             .line_indices
@@ -9825,6 +9843,40 @@ fn is_affiliation_mark_text(text: &str) -> bool {
         return false;
     }
     has_mark
+}
+
+/// A row of letter affiliation marks, possibly followed by a footnote
+/// number (`a`, `b,1`, `a,b`). Every token starts with one lowercase
+/// letter, and the rest is digits and mark punctuation.
+fn is_letter_affiliation_mark_row(text: &str) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut letter_token = false;
+    for tok in &tokens {
+        let mut chars = tok.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if first.is_ascii_lowercase() {
+            if chars.all(|c| {
+                c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        ',' | ';' | '*' | '∗' | '†' | '‡' | '§' | '¶' | '⋆' | '(' | ')' | '+'
+                    )
+            }) {
+                letter_token = true;
+                continue;
+            }
+            return false;
+        }
+        if !is_affiliation_mark_text(tok) {
+            return false;
+        }
+    }
+    letter_token
 }
 
 fn has_email_address_loose(text: &str) -> bool {
@@ -10000,12 +10052,29 @@ fn has_institution_keyword(text: &str) -> bool {
     })
 }
 
+/// An affiliation letter glued to its institution by extraction
+/// (`aDepartment of Informatics`). The letter is a superscript mark, so
+/// the institution checks read the line without it.
+fn strip_glued_affiliation_letter(text: &str) -> &str {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    if let (Some(first), Some(second)) = (chars.next(), chars.next()) {
+        if first.is_ascii_lowercase() && second.is_ascii_uppercase() {
+            return &trimmed[first.len_utf8()..];
+        }
+    }
+    trimmed
+}
+
 fn is_title_page_affiliation_row(joined: &str, parts: &[&str]) -> bool {
+    let joined = strip_glued_affiliation_letter(joined);
     let cleaned = strip_author_marks(joined);
     if crate::translate::is_institution_line(&cleaned)
-        || parts
-            .iter()
-            .any(|p| crate::translate::is_institution_line(&strip_author_marks(p)))
+        || parts.iter().any(|p| {
+            crate::translate::is_institution_line(&strip_author_marks(
+                strip_glued_affiliation_letter(p),
+            ))
+        })
     {
         return true;
     }
@@ -20207,6 +20276,109 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn elsevier_letter_marks_above_authors_and_glued_to_affiliations_stay_untouched() {
+        let mut glyphs = Vec::new();
+        let mut id = 1u32;
+        let mut push_line = |y: f32, x0: f32, size: f32, text: &str| {
+            let mut x = x0;
+            for ch in text.chars() {
+                let mut g = glyph(id, x, y, &ch.to_string(), false);
+                g.font_size = size;
+                g.bbox = [x, y, x + size * 0.55, y + size];
+                g.advance = [size * 0.55, 0.0];
+                glyphs.push(g);
+                id += 1;
+                x += size * 0.55;
+            }
+        };
+        // Title, then 10pt letter marks (`a`, `b,1`) on their own baseline
+        // just above the author names.
+        push_line(682.2, 115.0, 17.2, "Efficient algorithms for the basis of finite");
+        push_line(660.2, 223.0, 17.2, "Abelian groups");
+        push_line(612.1, 268.6, 10.0, "a");
+        push_line(612.1, 427.0, 10.0, "b,1");
+        push_line(606.8, 138.0, 14.3, "Gregory Karagiorgos and Dimitrios Poulakis");
+        // Affiliation letter glued to the department name by extraction.
+        push_line(583.7, 163.0, 10.9, "aDepartment of Informatics and Telecommunications");
+        push_line(570.1, 240.0, 10.9, "University of Athens");
+        push_line(556.7, 186.5, 10.9, "Panepistimioupolis 157 84, Athens, Greece");
+        push_line(543.0, 218.4, 8.0, "b");
+        push_line(539.0, 223.6, 10.9, "Department of Mathematics,");
+        push_line(525.6, 202.7, 10.9, "Aristotle University of Thessaloniki,");
+        push_line(512.0, 223.6, 10.9, "Thessaloniki 54124, Greece");
+        push_line(465.0, 91.9, 10.9, "Abstract");
+        push_line(
+            440.2,
+            91.9,
+            10.9,
+            "Let G be a finite abelian group with N elements and a generating system.",
+        );
+
+        let pages = vec![PageInfo {
+            index: 0,
+            object_id: "1 0".into(),
+            media_box: [0.0, 0.0, 595.0, 842.0],
+            rotate: 0,
+        }];
+        let out = segment_placed(&glyphs, &SegmentFlags::default(), &[], &pages);
+        let seg_texts: Vec<&str> = out.segments.iter().map(|s| s.text.as_str()).collect();
+        assert!(
+            seg_texts.iter().any(|t| t.contains("Efficient algorithms")),
+            "paper title must remain a segment: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().any(|t| t.contains("Abstract")),
+            "Abstract heading must remain a segment: {seg_texts:?}"
+        );
+        assert!(
+            seg_texts.iter().any(|t| t.contains("finite abelian group")),
+            "Abstract body must remain a segment: {seg_texts:?}"
+        );
+        for forbidden in [
+            "Karagiorgos",
+            "Poulakis",
+            "Informatics",
+            "University of Athens",
+            "Panepistimioupolis",
+            "Mathematics",
+            "Thessaloniki",
+        ] {
+            assert!(
+                seg_texts.iter().all(|t| !t.contains(forbidden)),
+                "author-block text {forbidden:?} should not enter segments: {seg_texts:?}"
+            );
+        }
+        let kept_author = out
+            .kept
+            .iter()
+            .filter(|(_, reason)| reason == "author-block")
+            .count();
+        assert!(
+            kept_author >= 38 + 4,
+            "author names and their letter marks must be kept: {kept_author}"
+        );
+    }
+
+    #[test]
+    fn letter_affiliation_mark_rows_are_recognized() {
+        assert!(is_letter_affiliation_mark_row("a b,1"));
+        assert!(is_letter_affiliation_mark_row("a"));
+        assert!(is_letter_affiliation_mark_row("1 a"));
+        assert!(!is_letter_affiliation_mark_row("and"));
+        assert!(!is_letter_affiliation_mark_row("1 2"));
+        assert!(!is_letter_affiliation_mark_row(""));
+        assert_eq!(
+            strip_glued_affiliation_letter("aDepartment of Informatics"),
+            "Department of Informatics"
+        );
+        assert_eq!(
+            strip_glued_affiliation_letter("University of Athens"),
+            "University of Athens"
+        );
+        assert_eq!(strip_glued_affiliation_letter("eBay"), "Bay");
+    }
+
     fn title_page_author_block_stops_before_unlabelled_abstract_prose() {
         let mut glyphs = Vec::new();
         let mut id = 1u32;
