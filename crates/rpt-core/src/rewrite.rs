@@ -560,6 +560,7 @@ fn rewrite_translation_once(
     let overlay = matches!(opts.mode, OutputMode::Bilingual(BilingualLayout::Overlay));
     let by_id = glyph_index(&extraction.glyphs);
     let mut keep: HashMap<u32, String> = HashMap::default();
+    let mut retained_qed: Vec<(u32, Vec<u32>)> = Vec::new();
     // Prose glyphs of a sentence kept in its source because an inline
     // formula was not holed. They are English body text left untranslated,
     // not math, and coverage must count them as a miss.
@@ -919,6 +920,11 @@ fn rewrite_translation_once(
         let translated = restore_flattened_set(&translated, &segment_glyphs);
         let translated = restore_flattened_powers(&translated, &segment_glyphs);
         let translated = strip_detached_display_echo(&translated, &segment_glyphs);
+        let (translated, qed_ids) = preserve_trailing_qed(&translated, &segment_glyphs);
+        for id in qed_ids {
+            keep.insert(id, "math-block".into());
+            retained_qed.push((id, segment.glyph_ids.clone()));
+        }
         // `⟦7⟧ + ⟦8⟧⟦9⟧⟦10⟧⟦11⟧)`: one inline formula cut into four glued
         // holes. Seating them separately drops scripts and overlaps the next
         // line. A paragraph that only joined because a set exponent was read
@@ -1493,7 +1499,8 @@ fn rewrite_translation_once(
     // in the margin. It belongs on the previous line of the same paragraph.
     // Do this before the indent snap, so `。一般而言` can return to the
     // column once the period has left.
-    pull_opening_punctuation(&mut drawn);
+    pull_opening_punctuation_in(&mut drawn, Some((extraction, &stack_shifts)));
+    pull_opening_punctuation_onto_kept(&mut drawn, extraction, &stack_shifts);
     // `，依此类推` seated after the second formula runs past the column.
     // Drop that tail onto the next line, ahead of `一般而言`. The comma
     // stays with the formula.
@@ -1545,6 +1552,9 @@ fn rewrite_translation_once(
     for shift in &mut stack_shifts {
         shift.ids.retain(|id| !listed.contains(id));
     }
+    align_retained_qed(
+        &retained_qed, &mut drawn, extraction, &by_id, &mut listing_shifts, &mut stack_shifts, &mut keep,
+    );
     reposition_listings(doc, extraction, &listing_shifts, &mut succeeded, &mut keep)?;
     reposition_stacks(doc, extraction, &stack_shifts, &mut succeeded, &mut keep)?;
     // An unmapped `ℓ` never entered the line, so the translation was drawn
@@ -7153,6 +7163,175 @@ fn strip_detached_display_echo(text: &str, glyphs: &[&Glyph]) -> String {
     out
 }
 
+fn is_qed_symbol(ch: char) -> bool {
+    matches!(ch, '\u{25A1}' | '\u{25A0}' | '\u{220E}')
+}
+
+/// A proof-ending QED square at the right margin of the last line belongs in
+/// its original math/symbol face. Redrawing it inside the Chinese prose pulls
+/// it left and flags it as tofu.
+fn preserve_trailing_qed(text: &str, glyphs: &[&Glyph]) -> (String, Vec<u32>) {
+    let trimmed = text.trim_end();
+    let Some(last_ch) = trimmed.chars().last() else {
+        return (text.to_string(), Vec::new());
+    };
+    if !is_qed_symbol(last_ch) || !trimmed.chars().any(is_han_char) {
+        return (text.to_string(), Vec::new());
+    }
+    let non_ws: Vec<&Glyph> = glyphs
+        .iter()
+        .copied()
+        .filter(|glyph| !glyph.invisible && !glyph.unicode.trim().is_empty())
+        .collect();
+    let Some(bottom_y) = non_ws
+        .iter()
+        .map(|glyph| glyph.matrix[5])
+        .reduce(f32::min)
+    else {
+        return (text.to_string(), Vec::new());
+    };
+    let mut last_line: Vec<&Glyph> = non_ws
+        .iter()
+        .copied()
+        .filter(|glyph| (glyph.matrix[5] - bottom_y).abs() <= glyph.font_size.max(1.0) * 0.55)
+        .collect();
+    last_line.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+    let Some(&last_glyph) = last_line.last() else {
+        return (text.to_string(), Vec::new());
+    };
+    let gtext = last_glyph.unicode.trim();
+    if gtext.chars().count() != 1 || !gtext.chars().all(is_qed_symbol) {
+        return (text.to_string(), Vec::new());
+    }
+    if shares_prose_operator(last_glyph, glyphs) {
+        return (text.to_string(), Vec::new());
+    }
+    let upper = last_glyph.font_name.to_ascii_uppercase();
+    let symbol_face = is_math_font(&last_glyph.font_name)
+        || ["MSAM", "LASY", "AMSA", "CMSY", "STIX", "MATH", "SYM"]
+            .iter()
+            .any(|needle| upper.contains(needle));
+    let separated = last_line.len() >= 2 && {
+        let prev = last_line[last_line.len() - 2];
+        last_glyph.matrix[4] - glyph_paint_right(prev) >= last_glyph.font_size.max(1.0) * 0.6
+    };
+    if !symbol_face && !separated {
+        return (text.to_string(), Vec::new());
+    }
+    let keep_to = trimmed.len() - last_ch.len_utf8();
+    let stripped = trimmed[..keep_to].trim_end().to_string();
+    (stripped, vec![last_glyph.id])
+}
+
+/// A translated proof can use fewer lines than its source. The original
+/// proof-end symbol follows the last translated line and stays at the right margin.
+fn align_retained_qed(
+    marks: &[(u32, Vec<u32>)],
+    drawn: &mut [Drawn],
+    extraction: &Extraction,
+    by_id: &HashMap<u32, usize>,
+    listing: &mut [ListingShift],
+    stack: &mut Vec<ListingShift>,
+    keep: &mut HashMap<u32, String>,
+) {
+    for (id, source) in marks {
+        let Some(glyph) = by_id.get(id).and_then(|i| extraction.glyphs.get(*i)) else {
+            continue;
+        };
+        let ids: HashSet<u32> = source.iter().copied().filter(|other| other != id).collect();
+        // Removing the terminal QED symbol can expose a final period, which
+        // makes a single-line proof look like a new indented paragraph.
+        // Keep such a line at the left edge of its single-line source.
+        let hosts: Vec<usize> = drawn
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.page == glyph.page_index
+                    && !line.text.trim().is_empty()
+                    && line.glyph_ids.iter().any(|gid| ids.contains(gid))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if hosts.len() == 1 {
+            let index = hosts[0];
+            let source_ink: Vec<&Glyph> = source
+                .iter()
+                .filter_map(|gid| by_id.get(gid).and_then(|i| extraction.glyphs.get(*i)))
+                .filter(|g| !g.invisible && !g.unicode.trim().is_empty())
+                .collect();
+            let single_source = !source_ink.is_empty()
+                && source_ink.iter().all(|g| {
+                    g.page_index == glyph.page_index
+                        && (g.matrix[5] - glyph.matrix[5]).abs() <= glyph.font_size.max(1.0) * 0.8
+                });
+            let source_left = source_ink
+                .iter()
+                .map(|g| g.matrix[4])
+                .fold(f32::INFINITY, f32::min);
+            let line = &drawn[index];
+            let offset = line.x - source_left;
+            let separate = listing.iter().chain(stack.iter()).any(|shift| {
+                shift.page == glyph.page_index
+                    && shift.ids.iter().any(|gid| ids.contains(gid))
+            });
+            if single_source
+                && !separate
+                && (line.y - glyph.matrix[5]).abs() < 0.5
+                && (offset - line.size * 2.0).abs() <= line.size * 0.15
+            {
+                drawn[index].x = source_left;
+            }
+        }
+        let host = hosts
+            .iter()
+            .map(|&index| &drawn[index])
+            .min_by(|a, b| a.y.total_cmp(&b.y));
+        let Some(host) = host else { continue };
+        let collision = drawn.iter().any(|line| {
+            line.page == host.page
+                && !line.text.trim().is_empty()
+                && (line.y - host.y).abs() < host.size.max(1.0) * 0.5
+                && line.x < glyph_paint_right(glyph)
+                && line_ink_right(line) > glyph.matrix[4] - 1.0
+        });
+        if collision {
+            continue;
+        }
+        let current = listing
+            .iter()
+            .chain(stack.iter())
+            .find(|shift| shift.page == glyph.page_index && shift.ids.contains(id));
+        if let Some(shift) = current {
+            let existing_x = glyph.matrix[4] + shift.dx;
+            let existing_y = glyph.matrix[5] + shift.dy;
+            if (existing_x - glyph.matrix[4]).abs() < 0.1
+                && (existing_y - host.y).abs() < 0.1
+            {
+                continue;
+            }
+        } else if (glyph.matrix[5] - host.y).abs() < 0.1 {
+            continue;
+        }
+        // Restore the source position by redrawing only when it differs.
+        for shift in listing.iter_mut().chain(stack.iter_mut()) {
+            if shift.page == glyph.page_index {
+                shift.ids.retain(|other| other != id);
+            }
+        }
+        if (glyph.matrix[5] - host.y).abs() < 0.1 {
+            keep.entry(*id).or_insert_with(|| "math-block".into());
+        } else {
+            stack.push(ListingShift {
+                page: glyph.page_index,
+                ids: vec![*id],
+                dx: 0.0,
+                dy: host.y - glyph.matrix[5],
+                host_y: host.y,
+            });
+        }
+    }
+}
+
 fn detached_display_atom(glyph: &Glyph, glyphs: &[&Glyph]) -> bool {
     match inherent_keep(glyph) {
         Some("formula" | "unmapped") => {}
@@ -11824,9 +12003,62 @@ fn ends_inside_formula(line: &Drawn) -> bool {
 
 /// `。我们可以` is a closer that wrapped onto its own line. Move it onto the
 /// previous line of the same paragraph so the next line starts on a character.
-fn pull_opening_punctuation(lines: &mut [Drawn]) {
+#[cfg(test)]
+fn pull_opening_punctuation(lines: &mut Vec<Drawn>) {
+    pull_opening_punctuation_in(lines, None);
+}
+
+/// Whether a punctuation mark immediately follows ink on its own baseline.
+fn preceded_by_ink(
+    line: &Drawn,
+    lines: &[Drawn],
+    extraction: &Extraction,
+    shifts: &[ListingShift],
+) -> bool {
+    let size = line.size.max(1.0);
+    let chars: Vec<char> = line.text.chars().collect();
+    let mut x = line.x;
+    for (i, ch) in chars.iter().enumerate() {
+        if !ch.is_whitespace() {
+            break;
+        }
+        x += line.widths.get(i).copied().unwrap_or(0.0)
+            + line.gaps.get(i).copied().unwrap_or(0.0);
+    }
+    let near = |right: f32| right <= x + size * 0.3 && x - right <= size * 0.8;
+    if lines.iter().any(|other| {
+        !std::ptr::eq(other, line)
+            && other.page == line.page
+            && !other.text.trim().is_empty()
+            && (other.y - line.y).abs() <= size * 0.35
+            && other.x < x
+            && near(line_ink_right(other))
+    }) {
+        return true;
+    }
+    extraction.glyphs.iter().any(|glyph| {
+        if glyph.page_index != line.page || glyph.invisible || glyph.unicode.trim().is_empty() {
+            return false;
+        }
+        let repositioned = shifts
+            .iter()
+            .any(|shift| shift.page == line.page && shift.ids.contains(&glyph.id));
+        if !repositioned && lines.iter().any(|other| other.glyph_ids.contains(&glyph.id)) {
+            return false;
+        }
+        let (dx, dy) = glyph_shift(glyph, shifts);
+        (glyph.matrix[5] + dy - line.y).abs() <= size * 0.55
+            && near(glyph_paint_right(glyph) + dx)
+    })
+}
+
+fn pull_opening_punctuation_in(
+    lines: &mut Vec<Drawn>,
+    context: Option<(&Extraction, &[ListingShift])>,
+) {
     let mut moves: Vec<(usize, usize)> = Vec::new();
     let mut reseat: Vec<(usize, f32)> = Vec::new();
+    let mut fallback: HashSet<usize> = HashSet::default();
     for index in 0..lines.len() {
         let chars: Vec<char> = lines[index].text.chars().collect();
         if lines[index].widths.len() != chars.len() || lines[index].cids.len() != chars.len() {
@@ -11888,17 +12120,62 @@ fn pull_opening_punctuation(lines: &mut [Drawn]) {
         if beside_hole {
             continue;
         }
-        let above_slots: Vec<usize> = (0..lines.len())
+        let mut above_slots: Vec<usize> = (0..lines.len())
             .filter(|&other| {
                 other != index
                     && lines[other].page == page
                     && paragraph_ids(&lines[other].glyph_ids, &ids)
                     && lines[other].y > y + size * 0.4
-                    && lines[other].y - y <= size * 1.8
+                    && lines[other].y - y <= size * 2.8
                     && lines[other].text.chars().any(is_han_char)
                     && !ends_inside_formula(&lines[other])
             })
             .collect();
+        let follows_ink = context.is_some_and(|(extraction, shifts)| {
+            preceded_by_ink(&lines[index], lines, extraction, shifts)
+        });
+        // Newly eligible wide-spaced lines must not steal a mark that already
+        // follows a formula on the current baseline.
+        if follows_ink {
+            above_slots.retain(|&other| lines[other].y - y <= size * 1.8);
+        }
+        if above_slots.is_empty() && !follows_ink {
+            fallback.insert(index);
+            above_slots = (0..lines.len())
+                .filter(|&other| {
+                    if other == index
+                        || lines[other].page != page
+                        || lines[other].y <= y + size * 0.4
+                        || lines[other].y - y > size * 2.5
+                        || (lines[other].x - lines[index].x).abs() > size * 1.5
+                        || !lines[other].text.chars().any(is_han_char)
+                        || ends_inside_formula(&lines[other])
+                    {
+                        return false;
+                    }
+                    let oy = lines[other].y;
+                    let oright = line_ink_right(&lines[other]);
+                    let has_between = lines.iter().enumerate().any(|(mid, line)| {
+                        mid != index
+                            && mid != other
+                            && line.page == page
+                            && !line.text.trim().is_empty()
+                            && line.y > y + size * 0.35
+                            && line.y < oy - size * 0.35
+                            && (line.x - lines[index].x).abs() <= size * 8.0
+                    });
+                    let has_right = lines.iter().enumerate().any(|(sib, line)| {
+                        sib != other
+                            && line.page == page
+                            && !line.text.trim().is_empty()
+                            && (line.y - oy).abs() <= size * 0.35
+                            && line.x >= oright - size * 0.2
+                            && line.x <= oright + size * 2.0
+                    });
+                    !has_between && !has_right
+                })
+                .collect();
+        }
         // The line above may be several slices around a formula. The closer
         // wrapped off the right-hand slice (`，依此类推`), not off `<x, y,z> 是`.
         let Some(min_dy) = above_slots
@@ -11928,7 +12205,32 @@ fn pull_opening_punctuation(lines: &mut [Drawn]) {
         }
         moves.push((index, above));
     }
+    let mut parked: Vec<Drawn> = Vec::new();
     for (from, to) in moves {
+        let different_style = lines[from].resource != lines[to].resource
+            || (lines[from].size - lines[to].size).abs() > 0.1
+            || lines[from].color != lines[to].color;
+        if fallback.contains(&from) && different_style {
+            // CIDs are local to a font resource. Keep the mark in its own
+            // font instead of copying its CID into a bold or different face.
+            for _ in 0..3 {
+                let mut right = line_ink_right(&lines[to]);
+                for mark in &parked {
+                    let mark: &Drawn = mark;
+                    if mark.page == lines[to].page && (mark.y - lines[to].y).abs() < 0.1 {
+                        right = right.max(line_ink_right(mark));
+                    }
+                }
+                if let Some(mut mark) = peel_leading_closer(&mut lines[from]) {
+                    mark.x = right;
+                    mark.y = lines[to].y;
+                    parked.push(mark);
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
         let lone: String = lines[from].text.trim().to_string();
         if !lone.is_empty()
             && lone.chars().all(line_start_closer)
@@ -11981,6 +12283,93 @@ fn pull_opening_punctuation(lines: &mut [Drawn]) {
             lines[index].x = x;
         }
     }
+    lines.extend(parked);
+}
+
+/// When the line directly above a leading closer was kept in its original
+/// text (not drawn in Chinese), pull_opening_punctuation finds no drawn line
+/// above. Park the closer at the end of that kept line so the Chinese line
+/// opens on a character.
+fn pull_opening_punctuation_onto_kept(
+    lines: &mut Vec<Drawn>,
+    extraction: &Extraction,
+    shifts: &[ListingShift],
+) {
+    let mut parked = Vec::new();
+    for index in 0..lines.len() {
+        if !closer_then_text(&lines[index]) {
+            continue;
+        }
+        let page = lines[index].page;
+        let size = lines[index].size.max(1.0);
+        let x = lines[index].x;
+        let y = lines[index].y;
+        let beside_left = lines.iter().enumerate().any(|(other, line)| {
+            other != index
+                && line.page == page
+                && (line.y - y).abs() <= size * 0.35
+                && line.x + 1.0 < x
+                && !line.text.trim().is_empty()
+        });
+        if beside_left || preceded_by_ink(&lines[index], lines, extraction, shifts) {
+            continue;
+        }
+        let max_right = line_ink_right(&lines[index]).max(x + size * 60.0);
+        let mut best_y: Option<f32> = None;
+        let mut best_right: f32 = f32::MIN;
+        let mut best_count = 0usize;
+        for glyph in &extraction.glyphs {
+            if glyph.page_index != page || glyph.invisible || glyph.unicode.trim().is_empty() {
+                continue;
+            }
+            if is_math_font(&glyph.font_name) {
+                continue;
+            }
+            let kept = !lines.iter().any(|line| line.glyph_ids.contains(&glyph.id));
+            if !kept {
+                continue;
+            }
+            let (dx, dy) = glyph_shift(glyph, shifts);
+            let gx = glyph.matrix[4] + dx;
+            let gy = glyph.matrix[5] + dy;
+            if gy <= y + size * 0.4 || gy - y > size * 1.8 {
+                continue;
+            }
+            if gx < x - size * 1.5 || gx > max_right + size * 2.0 {
+                continue;
+            }
+            let right = glyph_paint_right(glyph) + dx;
+            match best_y {
+                None => {
+                    best_y = Some(gy);
+                    best_right = right;
+                    best_count = 1;
+                }
+                Some(by) if gy < by - size * 0.35 => {
+                    best_y = Some(gy);
+                    best_right = right;
+                    best_count = 1;
+                }
+                Some(by) if (gy - by).abs() <= size * 0.35 => {
+                    best_right = best_right.max(right);
+                    best_count += 1;
+                }
+                _ => {}
+            }
+        }
+        let Some(target_y) = best_y else {
+            continue;
+        };
+        if best_count < 3 || !best_right.is_finite() {
+            continue;
+        }
+        if let Some(mut mark) = peel_leading_closer(&mut lines[index]) {
+            mark.x = best_right + size * 0.05;
+            mark.y = target_y;
+            parked.push(mark);
+        }
+    }
+    lines.extend(parked);
 }
 
 fn take_leading_mark(line: &mut Drawn) -> Option<(char, f32, u16)> {
@@ -44186,6 +44575,112 @@ mod tests {
             words.x,
             comma.x
         );
+    }
+
+    #[test]
+    fn preserve_trailing_qed_keeps_symbol_font_square_and_strips_text() {
+        let mut period = math_glyph(1, 516.0, 84.0, ".", false);
+        period.font_name = "OZAKRC+CMR10".into();
+        let mut qed = math_glyph(2, 531.5, 84.0, "□", true);
+        qed.font_name = "KSMUYF+MSAM10".into();
+        let glyphs = vec![&period, &qed];
+        let (stripped, ids) = preserve_trailing_qed("这证明了命题 2.5。 □", &glyphs);
+        assert_eq!(stripped, "这证明了命题 2.5。");
+        assert_eq!(ids, vec![2]);
+        assert!(!drawn_has_tofu(&test_draw(72.0, 84.0, 10.0, &stripped, vec![1])));
+    }
+
+    #[test]
+    fn retained_qed_follows_the_last_translated_line() {
+        let mut extraction = empty_extraction();
+        extraction.glyphs.push(math_glyph(1, 72.0, 84.0, "word", false));
+        extraction.glyphs.push(math_glyph(2, 531.5, 84.0, "□", true));
+        let mut line = test_draw(72.0, 99.0, 10.0, "证明结束。", vec![1]);
+        line.widths = vec![10.0; 5];
+        line.gaps.clear();
+        let by_id = glyph_index(&extraction.glyphs);
+        let mut stack = Vec::new();
+        let mut keep = HashMap::default();
+        align_retained_qed(
+            &[(2, vec![1, 2])], &mut [line], &extraction, &by_id, &mut [], &mut stack, &mut keep,
+        );
+        assert_eq!(stack.len(), 1);
+        assert_eq!(stack[0].ids, vec![2]);
+        assert_eq!(stack[0].dx, 0.0);
+        assert_eq!(stack[0].dy, 15.0);
+    }
+
+    #[test]
+    fn pull_opening_punctuation_handles_double_spaced_and_run_in_heading() {
+        let mut head = test_draw(72.0, 523.0, 9.8, "轨道序", vec![1]);
+        head.widths = vec![9.8; 3];
+        head.cids = vec![1; 3];
+        head.gaps = vec![0.0; 2];
+        let mut body = test_draw(72.0, 502.0, 9.8, "。竖直虚线", vec![2]);
+        body.widths = vec![9.8; 5];
+        body.cids = vec![1; 5];
+        body.gaps = vec![0.0; 4];
+        let mut lines = vec![head, body];
+        pull_opening_punctuation(&mut lines);
+        assert_eq!(lines[0].text, "轨道序。");
+        assert_eq!(lines[1].text, "竖直虚线");
+    }
+
+    #[test]
+    fn cross_segment_punctuation_preserves_font_and_adjacent_formula() {
+        let make = |x: f32, y: f32, text: &str, id: u32, resource: &str| {
+            let mut line = test_draw(x, y, 10.0, text, vec![id]);
+            let n = text.chars().count();
+            line.widths = vec![10.0; n];
+            line.cids = vec![1; n];
+            line.gaps = vec![0.0; n.saturating_sub(1)];
+            line.resource = resource.into();
+            line
+        };
+        let mut lines = vec![
+            make(72.0, 390.0, "检索方法", 1, "F-bold"),
+            make(72.0, 379.0, "，针对输入", 2, "F-regular"),
+        ];
+        pull_opening_punctuation(&mut lines);
+        assert_eq!(lines[0].text, "检索方法");
+        assert_eq!(lines[1].text, "针对输入");
+        let mark = lines.iter().find(|line| line.text == "，").unwrap();
+        assert_eq!(mark.resource, "F-regular");
+        assert_eq!((mark.x, mark.y), (112.0, 390.0));
+
+        let mut lines = vec![
+            make(72.0, 390.0, "对于每个嵌入", 1, "F-regular"),
+            make(82.0, 379.0, "，我们计算", 2, "F-regular"),
+        ];
+        let mut extraction = empty_extraction();
+        let mut symbol = math_glyph(9, 72.0, 379.0, "x", false);
+        symbol.bbox = [72.0, 377.0, 82.0, 387.0];
+        extraction.glyphs.push(symbol);
+        pull_opening_punctuation_in(&mut lines, Some((&extraction, &[])));
+        assert_eq!(lines[0].text, "对于每个嵌入");
+        assert_eq!(lines[1].text, "，我们计算");
+    }
+
+    #[test]
+    fn pull_opening_punctuation_onto_kept_english_line_above() {
+        let mut body = test_draw(114.0, 178.0, 9.0, "。这一任务", vec![2]);
+        let count = body.text.chars().count();
+        body.widths = vec![9.0; count];
+        body.cids = vec![1; count];
+        body.gaps = vec![0.0; count - 1];
+        let mut extraction = empty_extraction();
+        for (i, ch) in ['f', 'i', 'e', 'l', 'd'].iter().enumerate() {
+            let mut g = math_glyph(10 + i as u32, 480.0 + i as f32 * 5.0, 188.0, &ch.to_string(), false);
+            g.bbox = [g.matrix[4], 186.0, g.matrix[4] + 5.0, 195.0];
+            extraction.glyphs.push(g);
+        }
+        let mut lines = vec![body];
+        pull_opening_punctuation_onto_kept(&mut lines, &extraction, &[]);
+        let words = lines.iter().find(|line| line.text.contains('这')).unwrap();
+        assert!(!words.text.starts_with('。'));
+        let period = lines.iter().find(|line| line.text == "。").unwrap();
+        assert!((period.y - 188.0).abs() < 0.5);
+        assert!((period.x - 505.45).abs() < 1.0);
     }
 
     #[test]

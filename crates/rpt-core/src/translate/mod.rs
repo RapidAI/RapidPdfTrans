@@ -4836,7 +4836,33 @@ fn math_word(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "log" | "ln" | "exp" | "sin" | "cos" | "tan" | "max" | "min" | "sup" | "inf" | "det"
+        "log"
+            | "ln"
+            | "exp"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "max"
+            | "min"
+            | "sup"
+            | "inf"
+            | "det"
+            | "mod"
+            | "gcd"
+            | "lcm"
+            | "deg"
+            | "dim"
+            | "ker"
+            | "lim"
+            | "arg"
+            | "argmin"
+            | "argmax"
+            | "tr"
+            | "diag"
+            | "cov"
+            | "span"
+            | "rank"
+            | "pr"
     ) {
         return true;
     }
@@ -10030,5 +10056,21 @@ mod short_part_list_tests {
         assert!(!super::short_part_list(
             "We ablate the two groups of regularizers, one at a time, and report the change on every split."
         ));
+    }
+
+    #[test]
+    fn math_parenthetical_keeps_mod_and_standard_operators() {
+        assert_eq!(
+            super::strip_english_glosses("(mod 2)。根据引理 4.7，得到 0 (mod 2)。"),
+            "(mod 2)。根据引理 4.7，得到 0 (mod 2)。"
+        );
+        assert_eq!(
+            super::strip_english_glosses("满足 (dim V) = (gcd m, n) 且 (ker f) = 0。"),
+            "满足 (dim V) = (gcd m, n) 且 (ker f) = 0。"
+        );
+        assert_eq!(
+            super::strip_english_glosses("算法 (against oblivious adversaries) 成立。"),
+            "算法  成立。"
+        );
     }
 }
