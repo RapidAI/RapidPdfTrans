@@ -828,9 +828,12 @@ fn split_columns(line: Vec<&Glyph>) -> Vec<Vec<&Glyph>> {
         // "Table 1." then a one-em space is the caption sentence, not the
         // other column. The hard gap still splits a label from a real column.
         let caption_label = gap_inside_caption(&current, gap, size);
+        let heading_number =
+            gap_inside_numbered_heading(&current, &line[index..], gap, size, off_baseline);
         let column_gap = (gap > hard || gap > trigger)
             && !trailing_word
             && !caption_label
+            && !heading_number
             && !(justified_spread && gap <= hard);
         // Two full columns on one baseline can leave only ~1.2em. Em boxes
         // overlap, so the median gap is 0 and the trigger rises to 1.25em,
@@ -1093,6 +1096,75 @@ pub(crate) fn gap_inside_caption(left: &[&Glyph], gap: f32, size: f32) -> bool {
     }
     let hard = (size * 2.0).max(24.0);
     gap <= hard && piece_width(left) < size * 12.0 && caption_kind(&line_text(left)).is_some()
+}
+
+/// A tab stop after a standalone section number (e.g. '2   Related Work',
+/// '2.1   Safety Benchmarks') is a heading indent, not a second column.
+/// Leaving the index in its own segment lets the echoed digit stay behind
+/// when the translated title moves to close a hole above it.
+pub(crate) fn gap_inside_numbered_heading(
+    left: &[&Glyph],
+    right: &[&Glyph],
+    gap: f32,
+    size: f32,
+    off_baseline: bool,
+) -> bool {
+    if left.is_empty() || right.is_empty() || off_baseline {
+        return false;
+    }
+    let hard = (size * 2.0).max(24.0);
+    if gap > hard {
+        return false;
+    }
+    let left_text = line_text(left);
+    let tok = left_text.trim();
+    if tok.is_empty() || tok.contains(char::is_whitespace) {
+        return false;
+    }
+    let bare = tok.trim_end_matches('.');
+    if !is_section_number_token(bare) {
+        return false;
+    }
+    let right_text = line_text(right);
+    let right_trim = right_text.trim();
+    if !right_trim
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_uppercase())
+    {
+        return false;
+    }
+    if right_trim.contains("..") || right_trim.contains('…') || piece_ends_with_page_number(right) {
+        return false;
+    }
+    let is_bold_glyph = |g: &&Glyph| {
+        run_face(&g.font_name) == Some(RunFace::Bold) || bold_face(&g.font_name)
+    };
+    let left_ink: Vec<&&Glyph> = left
+        .iter()
+        .filter(|g| !g.unicode.trim().is_empty())
+        .collect();
+    let right_ink: Vec<&&Glyph> = right
+        .iter()
+        .filter(|g| !g.unicode.trim().is_empty())
+        .collect();
+    if left_ink.is_empty() || right_ink.is_empty() {
+        return false;
+    }
+    let left_bold = left_ink.iter().all(|g| is_bold_glyph(g));
+    let right_bold = right_ink.iter().take(4).all(|g| is_bold_glyph(g));
+    if !(left_bold && right_bold) && size < 11.5 {
+        return false;
+    }
+    if (left_ink[0].font_size - right_ink[0].font_size).abs() > size * 0.2 {
+        return false;
+    }
+    let has_wide_right_gap = right.windows(2).any(|pair| {
+        let r = pair[0].bbox[0].max(pair[0].bbox[2]);
+        let l = pair[1].bbox[0].min(pair[1].bbox[2]);
+        l - r > hard
+    });
+    !has_wide_right_gap
 }
 
 fn piece_width(piece: &[&Glyph]) -> f32 {
@@ -6245,6 +6317,22 @@ fn join_paragraphs(lines: Vec<VisualLine<'_>>) -> Vec<Vec<VisualLine<'_>>> {
     // Join each column on its own. The anchor is that column's median left edge,
     // so a chain of small indents cannot pull the other column in.
     let measures = page_measures(&lines);
+    let page_leadings = page_body_leadings(&lines);
+    // Separate superscript citations interrupt wide-spaced prose. Merging the
+    // surrounding lines can make the rewritten paragraph overflow its block.
+    let citation_marks: Vec<(u32, f32, f32, f32, f32)> = lines
+        .iter()
+        .filter(|line| {
+            let t = line.text.trim();
+            !t.is_empty()
+                && t.len() <= 16
+                && t.chars().any(|c| c.is_ascii_digit())
+                && t.chars().all(|c| {
+                    c.is_ascii_digit() || matches!(c, ',' | '-' | '–' | ' ' | '[' | ']' | '.')
+                })
+        })
+        .map(|line| (line.page, line.y, line.left, line.right, line.size))
+        .collect();
     let mut columns: Vec<Vec<VisualLine>> = Vec::new();
     // A display delimiter split off a heading (`(` at x 99) is no margin.
     // As a column it took the hanging bullet line `histories, …` and cut the
@@ -6347,9 +6435,12 @@ fn join_paragraphs(lines: Vec<VisualLine<'_>>) -> Vec<Vec<VisualLine<'_>>> {
         let mut current: Vec<VisualLine> = Vec::new();
         for line in column {
             let measure = measures.get(&line.page).copied().unwrap_or(0.0);
+            let max_leading = page_leadings.get(&line.page).copied().unwrap_or(0.0);
             if current
                 .last()
-                .is_some_and(|prev| continues_paragraph(prev, &line, measure))
+                .is_some_and(|prev| {
+                    continues_paragraph_with_leading(prev, &line, measure, max_leading)
+                })
                 || centered_list_keeps(&current, &line)
                 || centered_prose_keeps(&current, &line)
             {
@@ -6364,6 +6455,58 @@ fn join_paragraphs(lines: Vec<VisualLine<'_>>) -> Vec<Vec<VisualLine<'_>>> {
         if !current.is_empty() {
             paragraphs.push(current);
         }
+    }
+    // Restore the original segmentation of a wide-spaced paragraph when any
+    // of its lines carries a superscript citation. Plain wide-spaced prose,
+    // such as an abstract, still joins.
+    if !page_leadings.is_empty() {
+        let cited = |body: &VisualLine<'_>| {
+            body.glyphs.iter().any(|g| {
+                g.unicode.chars().any(|c| c.is_ascii_digit())
+                    && g.font_size < body.size * 0.8
+                    && g.matrix[5] > body.y + body.size * 0.15
+            }) || citation_marks.iter().any(|&(page, y, left, right, size)| {
+                page == body.page
+                    && size < body.size * 0.8
+                    && y > body.y + body.size * 0.15
+                    && y < body.y + body.size * 0.8
+                    && left >= body.left
+                    && right <= body.right + body.size
+            })
+        };
+        let mut restored = Vec::new();
+        for para in paragraphs {
+            let wide = para.windows(2).any(|pair| {
+                pair[0].y - pair[1].y > pair[0].size.max(pair[1].size).max(1.0) * 1.5
+            });
+            let relaxed = para
+                .first()
+                .is_some_and(|line| page_leadings.contains_key(&line.page));
+            if wide && relaxed && para.iter().any(|line| cited(line)) {
+                let mut current = Vec::new();
+                for line in para {
+                    let measure = measures.get(&line.page).copied().unwrap_or(0.0);
+                    if current.is_empty()
+                        || current.last().is_some_and(|prev| {
+                            continues_paragraph(prev, &line, measure)
+                        })
+                        || centered_list_keeps(&current, &line)
+                        || centered_prose_keeps(&current, &line)
+                    {
+                        current.push(line);
+                    } else {
+                        restored.push(std::mem::take(&mut current));
+                        current.push(line);
+                    }
+                }
+                if !current.is_empty() {
+                    restored.push(current);
+                }
+            } else {
+                restored.push(para);
+            }
+        }
+        paragraphs = restored;
     }
     paragraphs.extend(loose);
     paragraphs
@@ -6572,6 +6715,7 @@ fn find_column_continuation(
 struct ColumnHead {
     page: u32,
     left: f32,
+    right: f32,
     y: f32,
     size: f32,
     body: bool,
@@ -6584,6 +6728,7 @@ fn column_heads(paragraphs: &[Vec<VisualLine<'_>>]) -> Vec<ColumnHead> {
         .map(|para| ColumnHead {
             page: para[0].page,
             left: para[0].left,
+            right: para.iter().map(|line| line.right).fold(0.0f32, f32::max),
             y: para[0].y,
             size: para[0].size,
             body: substantial_paragraph(para) && !marked_footnote(para),
@@ -6601,7 +6746,7 @@ fn closes_the_column(current: &[VisualLine<'_>], heads: &[ColumnHead]) -> bool {
     !heads.iter().any(|head| {
         head.body
             && head.page == upper.page
-            && same_column_below(head.left, upper)
+            && same_column_below(head, upper)
             && head.y < upper.y - 0.5
             // `4ancient world wonders, …` is an 8pt footnote under 10pt body.
             // Its marker is fused to the first word, so it reads as body.
@@ -6613,10 +6758,18 @@ fn closes_the_column(current: &[VisualLine<'_>], heads: &[ColumnHead]) -> bool {
 /// We begin by investigating the` leaves its tail at 165pt after the run-in
 /// label, and the next line `initial forward pass.` is back at the 71pt
 /// margin. That margin is left of the tail by less than the tail is wide.
+/// A narrow display-equation clause (`if NOT VISIBLE,`) can sit even further
+/// inside the column; a single-column body paragraph directly spanning its
+/// horizontal range is still below it in the same column.
 /// A full-width paragraph under the right column starts a whole column away.
-fn same_column_below(head_left: f32, upper: &VisualLine<'_>) -> bool {
+fn same_column_below(head: &ColumnHead, upper: &VisualLine<'_>) -> bool {
+    let head_left = head.left;
+    let spans_upper_in_column = head_left <= upper.left + 1.0
+        && head.right >= upper.right - 1.0
+        && (head.right - head_left) <= 320.0;
     (head_left - upper.left).abs() <= 36.0
         || (head_left < upper.left && upper.left - head_left <= upper.right - upper.left)
+        || spans_upper_in_column
 }
 
 fn find_page_continuation(
@@ -7243,7 +7396,81 @@ fn caption_line_wrap(upper: &VisualLine<'_>, lower: &VisualLine<'_>) -> bool {
         && lower.text.chars().filter(|ch| ch.is_alphabetic()).count() >= 6
 }
 
+/// Detect 1.5x / double-spaced manuscript pages whose consecutive full-width
+/// body lines uniformly sit further apart than 1.5em. Single-spaced pages
+/// return no entry so paragraph joining is unchanged.
+fn page_body_leadings(lines: &[VisualLine<'_>]) -> crate::detmap::HashMap<u32, f32> {
+    let mut by_page: crate::detmap::HashMap<u32, Vec<&VisualLine<'_>>> =
+        crate::detmap::HashMap::default();
+    for line in lines {
+        by_page.entry(line.page).or_default().push(line);
+    }
+    let mut out = crate::detmap::HashMap::default();
+    for (page, mut page_lines) in by_page {
+        page_lines.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.left.total_cmp(&b.left)));
+        let mut ratios: Vec<(f32, f32)> = Vec::new();
+        let mut wrapped = 0usize;
+        for i in 0..page_lines.len() {
+            let upper = page_lines[i];
+            let size = upper.size.max(1.0);
+            if upper.right - upper.left < size * 20.0 {
+                continue;
+            }
+            if let Some(lower) = page_lines[i + 1..].iter().copied().find(|cand| {
+                let dy = upper.y - cand.y;
+                dy > size * 0.9
+                    && dy <= size * 2.25
+                    && (cand.left - upper.left).abs() <= 8.0
+                    && (cand.size - upper.size).abs() <= size * 0.1
+                    && cand.right - cand.left >= size * 16.0
+            }) {
+                let dy = upper.y - lower.y;
+                ratios.push((dy / size, dy));
+                if !sentence_end(upper.text.trim_end())
+                    || lower
+                        .text
+                        .trim_start()
+                        .starts_with(|ch: char| ch.is_ascii_lowercase())
+                {
+                    wrapped += 1;
+                }
+            }
+        }
+        if ratios.len() < 4 {
+            continue;
+        }
+        // Uniformly spaced, independently completed sentences are separate
+        // paragraphs. Require evidence that most lines wrap a sentence before
+        // treating the page as double-spaced prose.
+        if wrapped * 2 <= ratios.len() {
+            continue;
+        }
+        ratios.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (med_ratio, med_dy) = ratios[ratios.len() / 2];
+        if med_ratio <= 1.5 {
+            continue;
+        }
+        let consistent = ratios
+            .iter()
+            .filter(|(r, _)| (*r - med_ratio).abs() <= med_ratio * 0.2)
+            .count();
+        if consistent * 10 >= ratios.len() * 6 {
+            out.insert(page, (med_dy * 1.18).min(med_dy / med_ratio * 2.25));
+        }
+    }
+    out
+}
+
 fn continues_paragraph(upper: &VisualLine<'_>, lower: &VisualLine<'_>, measure: f32) -> bool {
+    continues_paragraph_with_leading(upper, lower, measure, 0.0)
+}
+
+fn continues_paragraph_with_leading(
+    upper: &VisualLine<'_>,
+    lower: &VisualLine<'_>,
+    measure: f32,
+    page_max_leading: f32,
+) -> bool {
     if upper.page != lower.page {
         return false;
     }
@@ -7299,7 +7526,8 @@ fn continues_paragraph(upper: &VisualLine<'_>, lower: &VisualLine<'_>, measure: 
     }
     let size = upper.size.max(lower.size).max(1.0);
     let dy = upper.y - lower.y;
-    if dy < size * 0.7 || dy > size * 1.5 {
+    let max_dy = (size * 1.5).max(page_max_leading.min(size * 2.25));
+    if dy < size * 0.7 || dy > max_dy {
         return false;
     }
     // A centered devroom list breaks the left edge on every line (`Energy,`
@@ -20094,4 +20322,164 @@ mod hyphen_model_names {
         assert!(super::ocr_garbage_token("3jOV9rOIit"));
     }
 
+    fn make_word_glyphs(id: &mut u32, x0: f32, y: f32, size: f32, font: &str, text: &str) -> Vec<crate::Glyph> {
+        let mut out = Vec::new();
+        let mut x = x0;
+        let adv = size * 0.52;
+        for ch in text.chars() {
+            let mut g = crate::Glyph {
+                id: *id,
+                page_index: 0,
+                source: crate::GlyphSource {
+                    kind: crate::SourceKind::PageContent,
+                    object_id: Some("1 0".into()),
+                    resource_name: None,
+                    stream_index: 0,
+                    operator_index: *id,
+                    byte_start: 0,
+                    byte_end: 1,
+                },
+                char_code: vec![ch as u8],
+                gid: None,
+                unicode: ch.to_string(),
+                unmapped: false,
+                font_object: Some("2 0".into()),
+                font_resource: "F1".into(),
+                font_name: font.into(),
+                font_size: size,
+                matrix: [size, 0.0, 0.0, size, x, y],
+                advance: [adv, 0.0],
+                bbox: [x, y, x + adv, y + size],
+                fill_color: crate::Color::gray(0.0),
+                stroke_color: crate::Color::gray(0.0),
+                render_mode: 0,
+                invisible: false,
+                clipped: false,
+                clip_uncertain: false,
+                vertical: false,
+                disposition: crate::Disposition::Pending,
+            };
+            if ch == ' ' {
+                g.advance = [size * 0.28, 0.0];
+                g.bbox[2] = x + size * 0.28;
+            }
+            x = g.bbox[2];
+            *id += 1;
+            out.push(g);
+        }
+        out
+    }
+
+    #[test]
+    fn w2p1_narrow_clause_above_column_body_does_not_stitch_to_right_column() {
+        let mut id = 1u32;
+        let mut glyphs = Vec::new();
+        // Narrow clause indented inside left column (e.g. piecewise equation case).
+        glyphs.extend(make_word_glyphs(&mut id, 190.0, 160.0, 9.0, "NimbusRom-Reg", "if NOT VISIBLE,"));
+        // Left-column body paragraph directly below spanning x=54..295.
+        glyphs.extend(make_word_glyphs(&mut id, 54.0, 100.0, 9.0, "NimbusRom-Reg", "Persisting inside the erased neighborhood yields high"));
+        glyphs.extend(make_word_glyphs(&mut id, 54.0, 89.0, 9.0, "NimbusRom-Reg", "violation, exposing reliance on non-local priors."));
+        // Right-column paragraph starting at top of page.
+        glyphs.extend(make_word_glyphs(&mut id, 315.0, 700.0, 9.0, "NimbusRom-Reg", "across probes on clusters, we aggregate metrics"));
+        glyphs.extend(make_word_glyphs(&mut id, 315.0, 689.0, 9.0, "NimbusRom-Reg", "initialized before any movement takes place."));
+        let segs = crate::segment_glyphs(&glyphs);
+        assert!(
+            !segs.iter().any(|s| s.text.contains("NOT VISIBLE") && s.text.contains("across probes")),
+            "narrow left-column clause above body prose must not stitch into right column: {segs:?}"
+        );
+    }
+
+    #[test]
+    fn w2p1_tab_separated_numbered_heading_stays_one_segment() {
+        let mut id = 1u32;
+        let mut glyphs = Vec::new();
+        // Bold numbered section heading with a 19pt tab stop (like Word/LibreOffice).
+        glyphs.extend(make_word_glyphs(&mut id, 124.7, 452.0, 12.0, "TimesNewRomanPS-BoldMT", "2"));
+        glyphs.extend(make_word_glyphs(&mut id, 153.0, 452.0, 12.0, "TimesNewRomanPS-BoldMT", "Related Work"));
+        // Bold numbered subsection heading with a 13pt tab stop.
+        glyphs.extend(make_word_glyphs(&mut id, 124.7, 362.0, 10.0, "TimesNewRomanPS-BoldMT", "2.1"));
+        glyphs.extend(make_word_glyphs(&mut id, 153.0, 362.0, 10.0, "TimesNewRomanPS-BoldMT", "Safety Benchmarks and Jailbreaks"));
+        let segs = crate::segment_glyphs(&glyphs);
+        assert!(
+            segs.iter().any(|s| s.text.contains("2") && s.text.contains("Related Work")),
+            "expected '2 Related Work' in one segment: {segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| s.text.contains("2.1") && s.text.contains("Safety Benchmarks")),
+            "expected '2.1 Safety Benchmarks' in one segment: {segs:?}"
+        );
+    }
+
+    #[test]
+    fn w2p1_double_spaced_manuscript_lines_join_into_one_paragraph() {
+        let mut id = 1u32;
+        let mut glyphs = Vec::new();
+        let lines = [
+            "We measured the electronic properties and gas sensing responses of",
+            "template-grown conducting polymer nanowires in our laboratory.",
+            "The nanowires have a striped structure typically eight microns",
+            "long and two hundred nanometers in diameter across samples.",
+            "Single-nanowire devices were contacted by gold electrodes using",
+            "dielectrophoretic assembly with rapid response and recovery.",
+        ];
+        // 11.7pt font with 20.3pt (~1.74x) uniform double-spaced leading.
+        for (i, text) in lines.iter().enumerate() {
+            let y = 520.0 - (i as f32) * 20.3;
+            glyphs.extend(make_word_glyphs(&mut id, 87.6, y, 11.7, "TimesNewRoman", text));
+        }
+        // Real paragraph break (40.6pt gap = 3.47x) below.
+        glyphs.extend(make_word_glyphs(&mut id, 87.6, 520.0 - 5.0 * 20.3 - 40.6, 11.7, "TimesNewRoman", "A separate paragraph starts cleanly after a double blank gap."));
+        let segs = crate::segment_glyphs(&glyphs);
+        assert!(
+            segs.iter().any(|s| s.text.contains("We measured") && s.text.contains("diameter across samples")),
+            "uniform double-spaced lines should join into one paragraph: {segs:?}"
+        );
+        assert!(
+            !segs.iter().any(|s| s.text.contains("We measured") && s.text.contains("separate paragraph")),
+            "real paragraph break must stay separate: {segs:?}"
+        );
+    }
+
+    #[test]
+    fn w2p1_spaced_independent_sentences_remain_separate() {
+        let mut id = 1u32;
+        let mut glyphs = Vec::new();
+        let names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta"];
+        for (i, name) in names.iter().enumerate() {
+            let text = format!("{name} paragraph describes an independent method in detail.");
+            glyphs.extend(make_word_glyphs(&mut id, 40.0, 700.0 - i as f32 * 20.0, 12.0, "TimesNewRoman", &text));
+        }
+        let segs = crate::segment_glyphs(&glyphs);
+        assert_eq!(segs.len(), names.len(), "independent sentences must stay separate: {segs:?}");
+    }
+
+    #[test]
+    fn w2p1_double_spaced_paragraph_with_superscript_citations_is_not_merged() {
+        let mut id = 1u32;
+        let mut glyphs = Vec::new();
+        let lines = [
+            "We measured the electronic properties and gas sensing responses of",
+            "template-grown conducting polymer nanowires in our laboratory as",
+            "described by the previous studies of sensors and their fabrication.",
+            "The nanowires have a striped structure typically eight microns",
+            "long and two hundred nanometers in diameter across samples.",
+        ];
+        for (i, text) in lines.iter().enumerate() {
+            let y = 520.0 - (i as f32) * 20.3;
+            glyphs.extend(make_word_glyphs(&mut id, 87.6, y, 11.7, "TimesNewRoman", text));
+            if i == 1 {
+                let right = glyphs.last().unwrap().bbox[2];
+                glyphs.extend(make_word_glyphs(&mut id, right, y + 4.7, 7.8, "TimesNewRoman", "1"));
+            }
+        }
+        let segs = crate::segment_glyphs(&glyphs);
+        assert!(
+            segs.iter().any(|s| s.text.contains("We measured")),
+            "{segs:?}"
+        );
+        assert!(
+            !segs.iter().any(|s| s.text.contains("We measured") && s.text.contains("diameter across samples")),
+            "wide-spaced prose with superscript citations should retain its previous segmentation: {segs:?}"
+        );
+    }
 }

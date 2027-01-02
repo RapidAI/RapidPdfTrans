@@ -4083,10 +4083,20 @@ fn column_gutter(glyphs: &[&Glyph], size: f32) -> Option<(ColBox, ColBox)> {
     };
     let left = bounds(first);
     let right = bounds(second);
-    if right.left - left.right < size * 1.15 {
+    let gutter = right.left - left.right;
+    if gutter < size * 1.15 {
         return None;
     }
-    if left.right - left.left < size * 8.0 || right.right - right.left < size * 8.0 {
+    let left_w = left.right - left.left;
+    let right_w = right.right - right.left;
+    let both_wide = left_w >= size * 8.0 && right_w >= size * 8.0;
+    // A cross-column paragraph whose tail/head in one column is a short line
+    // (under 8em) still has a real column gutter; returning None turns its
+    // MergeSpan into a full-page box that swallows both columns.
+    let one_short_col = left_w.max(right_w) >= size * 12.0
+        && left_w.min(right_w) >= size * 2.0
+        && gutter >= (size * 1.4).max(12.0);
+    if !both_wide && !one_short_col {
         return None;
     }
     Some((left, right))
@@ -14852,6 +14862,9 @@ fn segment_crosses_column(glyphs: &[&Glyph], neighbors: &[&Glyph], size: f32) ->
         // Segmentation keeps that space inside the caption. Layout must too,
         // or the caption is left in English as an overflow.
         if crate::segment::gap_inside_caption(left, *gap, size) {
+            return false;
+        }
+        if crate::segment::gap_inside_numbered_heading(left, &ordered[index + 1..], *gap, size, false) {
             return false;
         }
         // An inline formula leaves a hole on this baseline where the
@@ -28117,6 +28130,7 @@ fn close_column_holes_with(
         // index is short, so closing the hole above it used to lift `1.3`
         // onto the previous line and leave the title behind.
         merge_section_heading_blocks(&mut blocks, drawn);
+        attach_kept_section_numbers(&mut blocks, drawn, extraction, page);
         // A display equation is not a drawn line. Without it in the chain,
         // a shorter paragraph above resets the pull and leaves a hole
         // between `计算如下：` and equation (1).
@@ -29494,6 +29508,81 @@ fn merge_section_heading_blocks(blocks: &mut Vec<ColumnBlock>, drawn: &[Drawn]) 
         }
     }
     *blocks = kept;
+}
+
+/// When a numbered section heading's index (`2`, `2.1`, `3.5`) was echoed and
+/// kept in the source stream while its title was redrawn, carry the kept index
+/// in the title's block so closing a hole above moves both together.
+fn attach_kept_section_numbers(
+    blocks: &mut [ColumnBlock],
+    drawn: &[Drawn],
+    extraction: &Extraction,
+    page: u32,
+) {
+    let mut used: HashSet<u32> = drawn
+        .iter()
+        .filter(|line| line.page == page)
+        .flat_map(|line| line.glyph_ids.iter().copied())
+        .collect();
+    for block in blocks.iter() {
+        used.extend(block.kept_ids.iter().copied());
+    }
+    let page_glyphs: Vec<&Glyph> = extraction
+        .glyphs
+        .iter()
+        .filter(|g| g.page_index == page && !g.invisible)
+        .collect();
+    for block in blocks.iter_mut() {
+        if block.listing || block.indices.len() != 1 || !block.kept_ids.is_empty() {
+            continue;
+        }
+        let size = block.size.max(1.0);
+        let max_reach = (size * 4.5).max(48.0);
+        let mut cands: Vec<&Glyph> = page_glyphs
+            .iter()
+            .copied()
+            .filter(|g| {
+                !used.contains(&g.id)
+                    && !g.unicode.trim().is_empty()
+                    && (g.matrix[5] - block.source_top).abs() <= size * 0.35
+                    && (g.font_size - size).abs() <= size * 0.25
+                    && g.bbox[2].max(g.matrix[4]) <= block.left + 1.0
+                    && block.left - g.bbox[0].min(g.matrix[4]) <= max_reach
+            })
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
+        cands.sort_by(|a, b| a.matrix[4].total_cmp(&b.matrix[4]));
+        let text: String = cands.iter().map(|g| g.unicode.trim()).collect();
+        let bare = text.trim_end_matches('.');
+        let is_sec_num = !bare.is_empty()
+            && bare.split('.').count() <= 4
+            && bare
+                .split('.')
+                .all(|p| !p.is_empty() && p.len() <= 2 && p.bytes().all(|b| b.is_ascii_digit()));
+        if !is_sec_num {
+            continue;
+        }
+        let num_left = cands
+            .iter()
+            .map(|g| g.bbox[0].min(g.matrix[4]))
+            .fold(f32::MAX, f32::min);
+        let prose_before = page_glyphs.iter().any(|g| {
+            !g.unicode.trim().is_empty()
+                && (g.matrix[5] - block.source_top).abs() <= size * 0.35
+                && g.bbox[2].max(g.matrix[4]) < num_left
+                && num_left - g.bbox[2].max(g.matrix[4]) <= size * 2.5
+        });
+        if prose_before {
+            continue;
+        }
+        for g in &cands {
+            block.kept_ids.push(g.id);
+            used.insert(g.id);
+        }
+        block.left = block.left.min(num_left);
+    }
 }
 
 /// A display under the heading (`Q = [z q q]`) stays in the source stream.
@@ -57496,5 +57585,111 @@ mod w2_p0_accent_tests {
         assert_eq!(coverage_fallbacks('ϱ'), &['ρ']);
         assert!(cover_with_fallbacks("ϑ".chars()).contains(&('θ' as u32)));
         assert!(stand_ins('ϑ').contains(&'θ'));
+    }
+
+    fn make_glyph(id: u32, x: f32, y: f32, size: f32, ch: &str) -> Glyph {
+        Glyph {
+            id,
+            page_index: 0,
+            source: crate::GlyphSource {
+                kind: crate::SourceKind::PageContent,
+                object_id: Some("1 0".into()),
+                resource_name: None,
+                stream_index: 0,
+                operator_index: id,
+                byte_start: 0,
+                byte_end: 1,
+            },
+            char_code: ch.as_bytes().to_vec(),
+            gid: None,
+            unicode: ch.into(),
+            unmapped: false,
+            font_object: Some("2 0".into()),
+            font_resource: "F1".into(),
+            font_name: "TimesNewRoman".into(),
+            font_size: size,
+            matrix: [size, 0.0, 0.0, size, x, y],
+            advance: [size * 0.5, 0.0],
+            bbox: [x, y, x + size * 0.5, y + size],
+            fill_color: crate::Color::gray(0.0),
+            stroke_color: crate::Color::gray(0.0),
+            render_mode: 0,
+            invisible: false,
+            clipped: false,
+            clip_uncertain: false,
+            vertical: false,
+            disposition: crate::Disposition::Pending,
+        }
+    }
+
+    #[test]
+    fn w2p1_column_gutter_splits_short_tail_cross_column_segment() {
+        let mut glyphs = Vec::new();
+        // Short 4-em tail in left column (x=190..226, y=160).
+        for (i, ch) in "if case,".chars().enumerate() {
+            let mut g = make_glyph(i as u32 + 1, 190.0 + i as f32 * 4.5, 160.0, 9.0, &ch.to_string());
+            g.bbox = [g.matrix[4], 160.0, g.matrix[4] + 4.5, 169.0];
+            glyphs.push(g);
+        }
+        // Full 20-em line in right column (x=315..495, y=700).
+        for (i, ch) in "Across probes on clusters we aggregate risk".chars().enumerate() {
+            let mut g = make_glyph(100 + i as u32, 315.0 + i as f32 * 4.5, 700.0, 9.0, &ch.to_string());
+            g.bbox = [g.matrix[4], 700.0, g.matrix[4] + 4.5, 709.0];
+            glyphs.push(g);
+        }
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        let split = column_gutter(&refs, 9.0);
+        assert!(split.is_some(), "short-tail cross-column segment must still report a column gutter");
+    }
+
+    #[test]
+    fn w2p1_segment_crosses_column_allows_numbered_heading_tab() {
+        let mut glyphs = Vec::new();
+        let mut g0 = make_glyph(1, 124.7, 454.0, 12.0, "2");
+        g0.font_name = "TimesNewRomanPS-BoldMT".into();
+        g0.bbox = [124.7, 451.8, 130.7, 463.8];
+        glyphs.push(g0);
+        let mut x = 153.0;
+        for (i, ch) in "Related Work".chars().enumerate() {
+            let mut g = make_glyph(10 + i as u32, x, 454.0, 12.0, &ch.to_string());
+            g.font_name = "TimesNewRomanPS-BoldMT".into();
+            g.bbox = [x, 451.8, x + 6.0, 463.8];
+            x += 6.0;
+            glyphs.push(g);
+        }
+        let refs: Vec<&Glyph> = glyphs.iter().collect();
+        assert!(
+            !segment_crosses_column(&refs, &refs, 12.0),
+            "tab-indented numbered heading must not be rejected as crossing two columns"
+        );
+    }
+
+    #[test]
+    fn w2p1_attach_kept_section_numbers_carries_echoed_index_with_heading() {
+        let mut g1 = make_glyph(1, 124.7, 363.6, 10.0, "2");
+        g1.bbox = [124.7, 361.7, 130.0, 371.6];
+        let mut g2 = make_glyph(2, 130.0, 363.6, 10.0, ".");
+        g2.bbox = [130.0, 361.7, 133.0, 371.6];
+        let mut g3 = make_glyph(3, 133.0, 363.6, 10.0, "1");
+        g3.bbox = [133.0, 361.7, 138.3, 371.6];
+        let mut gt = make_glyph(4, 153.0, 363.6, 10.0, "S");
+        gt.bbox = [153.0, 361.7, 160.0, 371.6];
+        let ex = extraction(vec![g1, g2, g3, gt]);
+        let drawn = vec![make_draw(0, 153.0, 363.6, 10.0, "安全基准", vec![4])];
+        let mut blocks = vec![ColumnBlock {
+            indices: vec![0],
+            kept_ids: Vec::new(),
+            top: 363.6,
+            bottom: 363.6,
+            left: 153.0,
+            right: 220.0,
+            source_top: 363.6,
+            source_bottom: 363.6,
+            size: 10.0,
+            listing: false,
+        }];
+        attach_kept_section_numbers(&mut blocks, &drawn, &ex, 0);
+        assert_eq!(blocks[0].kept_ids, vec![1, 2, 3]);
+        assert!((blocks[0].left - 124.7).abs() < 0.1);
     }
 }
